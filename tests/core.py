@@ -245,17 +245,20 @@ def test_wine_registry():
 
 
 def test_paths():
-    saved = plat.HOST
-    plat.HOST = plat.MACOS
-    try:
-        equal("paths: terminal drag-and-drop escapes",
-              str(cfg.clean_typed_path(r"/Games/Hollow\ Knight\ Silksong.app")),
-              "/Games/Hollow Knight Silksong.app")
-    finally:
-        plat.HOST = saved
-    equal("paths: quotes stripped", str(cfg.clean_typed_path('"/a b/c"')), "/a b/c")
-    equal("paths: file URLs", str(cfg.clean_typed_path("file:///My%20Games/x")),
-          "/My Games/x")
+    if os.name != "nt":
+        # Backslash escapes are a Unix terminal thing; on Windows a backslash
+        # is the path separator and is left alone.
+        saved = plat.HOST
+        plat.HOST = plat.MACOS
+        try:
+            equal("paths: terminal drag-and-drop escapes",
+                  cfg.clean_typed_path(r"/Games/Hollow\ Knight\ Silksong.app"),
+                  Path("/Games/Hollow Knight Silksong.app"))
+        finally:
+            plat.HOST = saved
+    equal("paths: quotes stripped", cfg.clean_typed_path('"/a b/c"'), Path("/a b/c"))
+    equal("paths: file URLs", cfg.clean_typed_path("file:///My%20Games/x"),
+          Path("/My Games/x"))
 
     game = WORK / "locate/Hollow Knight Silksong"
     (game / plat.MACOS_APP / "Contents/MacOS").mkdir(parents=True)
