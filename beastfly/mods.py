@@ -43,6 +43,9 @@ class Mod:
     group: str = ""                 # parent folder, when the user files mods in categories
     enabled: bool = True
     roots: list = field(default_factory=list)   # absolute paths, as strings
+    # Set by install_archive when it replaced an existing copy of the mod.
+    replaced: bool = False
+    was_enabled: bool = True
 
     def __post_init__(self):
         if not self.name:
@@ -233,7 +236,8 @@ def scan(conf):
         mod.enabled = bool(active) or not assemblies
         mods.append(mod)
 
-    mods.sort(key=lambda m: m.id.lower())
+    # Loose mods first, then each group; by display name within each.
+    mods.sort(key=lambda m: (m.group.lower(), (m.name or m.id).lower()))
     return mods
 
 
@@ -338,12 +342,21 @@ def find(mods, query):
                 score = 3
             else:
                 continue
+            if alias == mod.group:
+                # Matching the folder a mod is filed in finds the whole group,
+                # but never outranks a mod matched by its own name.
+                score = max(score, 1)
             best = score if best is None else min(best, score)
         if best is not None:
             # Shorter ids win ties: the more specific match is usually meant.
             scored.append((best, len(mod.id), mod))
 
     scored.sort(key=lambda row: (row[0], row[1]))
+    # One exact hit beats any number of partial ones: /info qol means the mod
+    # called QoL, not everything in a QoL/ folder.
+    exact = [row for row in scored if row[0] == 0]
+    if len(exact) == 1:
+        return [exact[0][2]]
     return [row[2] for row in scored]
 
 
@@ -460,21 +473,37 @@ def install_archive(archive, conf, mod_id=None, source="manual",
     if archive.suffix.lower() == ".dll":
         mod_id = mod_id or archive.stem
         target = bepinex / "plugins" / mod_id
-        target.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(archive, target / archive.name)
-        return _finish(Mod(id=mod_id, source=source, source_id=source_id,
-                           version=version, roots=[str(target)]), conf)
+        aside = _set_aside(bepinex, mod_id)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(archive, target / archive.name)
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)
+            _restore_aside(aside)
+            raise
+        _discard_aside(aside)
+        mod = Mod(id=mod_id, source=source, source_id=source_id,
+                  version=version, roots=[str(target)])
+        mod.replaced, mod.was_enabled = bool(aside["moved"]), aside["enabled"]
+        return _finish(mod, conf)
 
     if archive.suffix.lower() != ".zip" or not zipfile.is_zipfile(archive):
         raise InstallError("%s is not a .zip or .dll. Unpack it manually, then /add the folder."
                            % archive.name)
 
-    with zipfile.ZipFile(archive) as zf:
+    try:
+        zf = zipfile.ZipFile(archive)
+    except (zipfile.BadZipFile, OSError) as error:
+        raise InstallError("%s can't be opened (%s)." % (archive.name, error))
+    with zf:
         names = [n for n in zf.namelist() if not n.endswith("/")]
         names = [n for n in names if Path(n).name not in SKIP_NAMES
                  and not n.startswith("__MACOSX")]
         if not names:
             raise InstallError("%s is empty." % archive.name)
+        if _looks_like_loader(names):
+            raise InstallError("%s is BepInEx itself, not a mod. Use /setup to install "
+                               "the loader." % archive.name)
 
         manifest = {}
         for name in names:
@@ -487,6 +516,14 @@ def install_archive(archive, conf, mod_id=None, source="manual",
 
         if not mod_id:
             mod_id = _derive_id(manifest, archive)
+        if source == "manual" and not manifest:
+            # A Nexus download keeps its id and version in the file name;
+            # remember them so /updates can check it later.
+            from .sources import nexus
+            parsed = nexus.parse_folder_name(archive.name)
+            if parsed:
+                source, source_id = "nexus", str(parsed["mod_id"])
+                version = version or parsed["version"]
 
         roots = _zip_roots(names)
         # A zip wrapped in one folder that isn't a BepInEx area: strip it.
@@ -498,25 +535,91 @@ def install_archive(archive, conf, mod_id=None, source="manual",
 
         written = set()
         total = len(names)
+        # Reinstalling over an older copy would leave its stale assemblies
+        # beside the new ones, and BepInEx loads both. Move the old copy aside,
+        # and put it back if anything goes wrong.
+        aside = _set_aside(bepinex, mod_id)
         try:
             _extract(zf, names, strip, bepinex, mod_id, written, total, on_progress)
-        except Exception:
+            if not written:
+                raise InstallError("Nothing installable found in %s." % archive.name)
+        except BaseException:
             # Never leave half a mod behind for BepInEx to choke on.
             for base in written:
                 shutil.rmtree(base, ignore_errors=True)
+            _restore_aside(aside)
             raise
-
-    if not written:
-        raise InstallError("Nothing installable found in %s." % archive.name)
+        _discard_aside(aside)
 
     mod = Mod(id=mod_id, source=source, source_id=source_id,
               version=version, roots=sorted(written))
+    mod.replaced = bool(aside["moved"])
+    mod.was_enabled = aside["enabled"]
     _apply_manifest(mod, manifest)
     if source != "manual":
         mod.source, mod.source_id = source, source_id
     if version:
         mod.version = version
     return _finish(mod, conf)
+
+
+ASIDE_DIR = ".beastfly-replacing"
+
+
+def _set_aside(bepinex, mod_id):
+    """Move any existing copy of `mod_id` out of BepInEx's sight.
+
+    Returns a record for _restore_aside / _discard_aside, including whether
+    the old copy was enabled so a reinstall doesn't silently switch it on.
+    """
+    record = {"moved": [], "enabled": True, "holding": bepinex / ASIDE_DIR / _slug(mod_id)}
+    assemblies = []
+    for area in AREAS + ATTACHED_AREAS:
+        current = bepinex / area / mod_id
+        if not current.exists() or not within(current, bepinex):
+            continue
+        assemblies += _assemblies(current)
+        holding = record["holding"] / area
+        holding.parent.mkdir(parents=True, exist_ok=True)
+        if holding.exists():
+            shutil.rmtree(holding, ignore_errors=True)
+        current.rename(holding)
+        record["moved"].append((holding, current))
+    if assemblies:
+        record["enabled"] = any(not _is_disabled_name(a.name) for a in assemblies)
+    return record
+
+
+def _restore_aside(record):
+    for holding, original in record["moved"]:
+        if original.exists():
+            shutil.rmtree(original, ignore_errors=True)
+        try:
+            holding.rename(original)
+        except OSError:
+            pass
+    _discard_aside(record)
+
+
+def _discard_aside(record):
+    holding = record["holding"]
+    if holding.exists():
+        shutil.rmtree(holding, ignore_errors=True)
+    for folder in (holding.parent,):
+        try:
+            folder.rmdir()                  # only if empty
+        except OSError:
+            pass
+
+
+def _slug(text):
+    return "".join(c if c.isalnum() or c in "-_." else "_" for c in str(text))
+
+
+def _looks_like_loader(names):
+    """True for a BepInEx pack zip, which must never be unpacked as a mod."""
+    return any("BepInEx/core/BepInEx.dll" in n or n.endswith("BepInEx.Preloader.dll")
+               for n in names)
 
 
 def _extract(zf, names, strip, bepinex, mod_id, written, total, on_progress):
@@ -546,13 +649,27 @@ def _extract(zf, names, strip, bepinex, mod_id, written, total, on_progress):
 
 def _install_folder(folder, conf, mod_id):
     target = conf.bepinex / "plugins" / mod_id
-    if target.exists():
-        if not within(target, conf.bepinex):
-            raise InstallError("Refusing to overwrite %s." % target)
-        shutil.rmtree(target)
-    shutil.copytree(folder, target, ignore=shutil.ignore_patterns(*SKIP_NAMES))
+    if not within(target, conf.bepinex):
+        raise InstallError("Refusing to write outside BepInEx: %s." % target)
+    aside = _set_aside(conf.bepinex, mod_id)
+    try:
+        shutil.copytree(folder, target, ignore=shutil.ignore_patterns(*SKIP_NAMES))
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        _restore_aside(aside)
+        raise
+    _discard_aside(aside)
     mod = Mod(id=mod_id, roots=[str(target)])
     _apply_manifest(mod, _read_manifest(target))
+    if mod.source == "manual":
+        from .sources import nexus
+        parsed = nexus.parse_folder_name(folder.name)
+        if parsed:
+            mod.source, mod.source_id = "nexus", str(parsed["mod_id"])
+            mod.version = mod.version or parsed["version"]
+            mod.name = parsed["name"]
+    mod.replaced = bool(aside["moved"])
+    mod.was_enabled = aside["enabled"]
     return _finish(mod, conf)
 
 
@@ -591,18 +708,33 @@ BEPINEX_ROOT_FILES = ("winhttp.dll", "doorstop_config.ini", "run_bepinex.sh",
 BEPINEX_EXECUTABLES = ("run_bepinex.sh", "libdoorstop.so", "libdoorstop.dylib")
 
 
+# Silksong's loader packs, best first. The BepInEx-owned one was deprecated in
+# favour of the community-maintained pack, and now only depends on it.
+PREFERRED_PACKS = ("silksong_modding-bepinexpack_silksong",
+                   "bepinex-bepinexpack_silksong")
+
+
 def find_bepinex_package(conf):
-    """The BepInEx pack for this community, from Thunderstore."""
+    """The BepInEx pack for this community, from Thunderstore.
+
+    Live packs beat deprecated ones, the known Silksong packs beat anything
+    else with BepInExPack in its name, and downloads break the rest of ties.
+    """
     from .sources import thunderstore
-    best = None
+    candidates = []
     for package in thunderstore.fetch(conf):
-        name = (package.get("name") or "").lower()
-        owner = (package.get("owner") or "").lower()
-        if "bepinexpack" in name.replace("_", "") and owner == "bepinex":
-            return package
-        if "bepinex" in name and best is None:
-            best = package
-    return best
+        name = (package.get("name") or "").lower().replace("_", "")
+        if "bepinexpack" not in name:
+            continue
+        full = thunderstore.full_name(package).lower()
+        preference = (PREFERRED_PACKS.index(full) if full in PREFERRED_PACKS
+                      else len(PREFERRED_PACKS))
+        candidates.append((bool(package.get("is_deprecated")), preference,
+                           -thunderstore.downloads(package), package))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda row: row[:3])
+    return candidates[0][3]
 
 
 def _bepinex_prefix(names):
@@ -645,6 +777,9 @@ def install_bepinex(archive, conf, on_progress=None):
         names = [n for n in zf.namelist()
                  if not n.endswith("/") and not n.startswith("__MACOSX")
                  and Path(n).name not in SKIP_NAMES]
+        if not any("BepInEx/core/" in n for n in names):
+            raise InstallError("%s has no BepInEx/core folder - it isn't a loader pack."
+                               % Path(archive).name)
         strip = _bepinex_prefix(names)
 
         total = len(names)
@@ -679,6 +814,14 @@ def install_bepinex(archive, conf, on_progress=None):
     return written
 
 
+def loader_files(conf):
+    """The loader's files beside the game that exist, for status and repair."""
+    if conf.game is None:
+        return []
+    return [conf.game / name for name in BEPINEX_ROOT_FILES
+            if plat.exists(conf.game / name)]
+
+
 def make_loader_runnable(conf):
     """Restore the executable bit on the loader's Unix launcher.
 
@@ -693,6 +836,10 @@ def make_loader_runnable(conf):
         path = conf.game / name
         if plat.is_file(path) and plat.make_executable(path):
             fixed.append(path)
+    # Unpacked by hand from a browser download, the dylib carries macOS's
+    # quarantine flag and dyld refuses to inject it. Harmless elsewhere.
+    plat.clear_quarantine([conf.game / name for name in BEPINEX_EXECUTABLES
+                           if plat.is_file(conf.game / name)])
     return fixed
 
 

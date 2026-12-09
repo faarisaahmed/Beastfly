@@ -6,17 +6,21 @@ packages), so we grab it wholesale and cache it rather than querying per mod.
 
 import gzip
 import json
+import os
+import re
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 from .. import config as cfg
+from ..ui import VERSION
 
 BASE = "https://thunderstore.io/c/%s/api/v1/package/"
 PACKAGE_PAGE = "https://thunderstore.io/c/%s/p/%s/%s/"
 CACHE_TTL = 6 * 3600
-USER_AGENT = "beastfly/0.1 (+silksong mod manager)"
+USER_AGENT = "beastfly/%s (+https://github.com/faarisaahmed/Beastfly)" % VERSION
 
 _memory = None
 
@@ -62,7 +66,9 @@ def fetch(conf, force=False, quiet=True):
         raw = _get(BASE % community)
         packages = json.loads(raw.decode("utf-8"))
         cfg.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(packages))
+        temporary = cache.with_suffix(".tmp")
+        temporary.write_text(json.dumps(packages))
+        os.replace(str(temporary), str(cache))
         _memory = packages
         return _memory
     except (urllib.error.URLError, OSError, ValueError) as error:
@@ -128,6 +134,70 @@ def split_dependency(dependency):
     return dependency, ""
 
 
+def downloads(package):
+    """Lifetime downloads across every version - a steadier signal than the latest."""
+    return sum((v.get("downloads") or 0) for v in package.get("versions") or [])
+
+
+def version_key(version):
+    """'1.10.2' -> (1, 10, 2), so versions compare as numbers, not strings.
+
+    Anything non-numeric (a '-beta' tail, say) sorts below the same release.
+    """
+    text = str(version or "").strip().lstrip("vV")
+    numbers = [int(n) for n in re.findall(r"\d+", text.split("-")[0].split("+")[0])]
+    while numbers and numbers[-1] == 0:
+        numbers.pop()                       # 1.2 == 1.2.0
+    pre = 0 if re.search(r"[-+][A-Za-z]", text) else 1
+    return tuple(numbers), pre
+
+
+def is_newer(candidate, current):
+    """True only if `candidate` is a strictly later version than `current`."""
+    if not candidate or not current:
+        return False
+    return version_key(candidate) > version_key(current)
+
+
+def satisfies(installed, wanted):
+    """Thunderstore pins exact versions; anything at least that new will do."""
+    if not wanted or not installed:
+        return True
+    return version_key(installed) >= version_key(wanted)
+
+
+def closure(conf, package, skip=None):
+    """Every package `package` needs, dependencies first, itself last.
+
+    `skip(dependency_string)` returns True for ones already satisfied, which
+    stops the walk there. BepInEx packs are left out - the loader isn't a mod.
+    Returns (ordered packages, [dependency strings not on Thunderstore]).
+    """
+    ordered, missing, seen = [], [], set()
+
+    def visit(current, depth):
+        name = full_name(current).lower()
+        if name in seen or depth > 12:
+            return
+        seen.add(name)
+        for dependency in dependencies(current):
+            key, _ = split_dependency(dependency)
+            if "bepinexpack" in key.lower().replace("_", ""):
+                continue
+            if skip and skip(dependency):
+                continue
+            found = by_full_name(conf, key)
+            if found is None:
+                if dependency not in missing:
+                    missing.append(dependency)
+                continue
+            visit(found, depth + 1)
+        ordered.append(current)
+
+    visit(package, 0)
+    return ordered, missing
+
+
 def index(conf):
     """Map of lowercase 'Owner-Name' -> package."""
     return {full_name(p).lower(): p for p in fetch(conf)}
@@ -143,51 +213,76 @@ def by_dependency(conf, dependency):
 
 
 def search(conf, query, limit=25):
-    """Rank packages by how well they match a free-text query."""
+    """Rank packages by how well they match a free-text query.
+
+    Word-aware: "damage numbers" finds ShowDamageNumbers. Deprecated packages
+    and the loader itself are left out.
+    """
     query = query.strip().lower()
     if not query:
         return []
+    words = [w for w in re.split(r"[\s_\-]+", query) if w]
+    folded = "".join(words)
     scored = []
     for package in fetch(conf):
         if package.get("is_deprecated"):
             continue
         name = (package.get("name") or "").lower()
+        if "bepinexpack" in name.replace("_", ""):
+            continue
+        compact = name.replace("_", "").replace("-", "")
         owner = (package.get("owner") or "").lower()
         version = latest(package) or {}
         description = (version.get("description") or "").lower()
+        categories = " ".join(package.get("categories") or []).lower()
 
-        if query == name:
+        if folded == compact:
             score = 0
-        elif name.startswith(query):
+        elif compact.startswith(folded):
             score = 1
-        elif query in name:
+        elif folded in compact:
             score = 2
-        elif query in owner:
+        elif all(w in compact for w in words):
             score = 3
-        elif query in description:
+        elif folded in owner.replace("_", ""):
             score = 4
+        elif all(w in description or w in categories or w in compact for w in words):
+            score = 5
         else:
             continue
         # Break ties by popularity so the obvious pick floats up.
-        scored.append((score, -package.get("rating_score", 0),
-                       -(version.get("downloads") or 0), package))
+        scored.append((score, -downloads(package), -package.get("rating_score", 0), package))
     scored.sort(key=lambda row: row[:3])
     return [row[3] for row in scored[:limit]]
 
 
+def browse(conf, limit=60):
+    """The most downloaded live mods - what /search with no query shows."""
+    live = [p for p in fetch(conf) if not p.get("is_deprecated")
+            and "bepinexpack" not in (p.get("name") or "").lower().replace("_", "")
+            and "Modpacks" not in (p.get("categories") or [])]
+    live.sort(key=lambda p: -downloads(p))
+    return live[:limit]
+
+
 def download(package, destination, version=None, on_progress=None):
-    """Stream a package zip to `destination`."""
+    """Stream a package zip to `destination`, only keeping it if it's whole.
+
+    Written to a .part file first and checked as a zip before it replaces the
+    destination, so a dropped connection can never be mistaken for a mod.
+    """
     url = download_url(package, version)
     if not url:
         raise SourceError("No download available for %s." % full_name(package))
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_name(destination.name + ".part")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
             total = int(response.headers.get("Content-Length") or 0)
             done = 0
-            with open(destination, "wb") as handle:
+            with open(partial, "wb") as handle:
                 while True:
                     chunk = response.read(65536)
                     if not chunk:
@@ -196,6 +291,18 @@ def download(package, destination, version=None, on_progress=None):
                     done += len(chunk)
                     if on_progress:
                         on_progress(done, total)
+        if total and done < total:
+            raise SourceError("Download of %s stopped early (%d of %d bytes)."
+                              % (full_name(package), done, total))
+        if not zipfile.is_zipfile(str(partial)):
+            raise SourceError("%s didn't download as a valid zip." % full_name(package))
+        os.replace(str(partial), str(destination))
     except (urllib.error.URLError, OSError) as error:
         raise SourceError("Download failed: %s" % error)
+    finally:
+        if partial.exists():
+            try:
+                partial.unlink()
+            except OSError:
+                pass
     return destination

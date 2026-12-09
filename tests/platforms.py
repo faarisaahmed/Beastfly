@@ -10,6 +10,7 @@ Run it directly: python3 tests/platforms.py
 """
 
 import os
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -92,6 +93,9 @@ class Pretend:
     """Run a block as if this were another OS, with a throwaway home folder."""
 
     def __init__(self, host, home, **patches):
+        # Spotlight would report whatever is on the real machine running the
+        # tests, so it is off unless a test hands in its own.
+        patches.setdefault("spotlight", lambda query, limit=20: [])
         self.patches = dict(patches, HOST=host, HOME=home)
         self.saved = {}
 
@@ -222,6 +226,39 @@ def test_macos_native(tmp):
               [support / "unity.Team Cherry.Hollow Knight Silksong"])
 
 
+def test_macos_documents_wineskin(tmp):
+    """A Wineskin wrapper kept in ~/Documents, one of them in a subfolder."""
+    home = tmp / "dochome"
+    for app in (home / "Documents/Silksong.app", home / "Documents/Games/Silksong 2.app"):
+        (app / "Contents/Wineskin.app").mkdir(parents=True)
+        windows_install(app / "Contents/SharedSupport/prefix/drive_c/GOG Games/"
+                              "Hollow Knight Silksong")
+    with Pretend(plat.MACOS, home, _steam_roots=lambda: []):
+        installs = cfg.find_installs()
+    equal("macos: wineskin wrappers in Documents found", len(installs), 2)
+    check("macos: labelled wineskin",
+          all(cfg.describe_install(i).startswith("wineskin") for i in installs),
+          [cfg.describe_install(i) for i in installs])
+
+
+def fake_mac_game(folder, game_archs, loader_archs):
+    """A macOS build whose binary and doorstop dylib report given architectures."""
+    cpu = {"x86_64": 0x01000007, "arm64": 0x0100000C}
+    macos = folder / plat.MACOS_APP / "Contents/MacOS"
+    macos.mkdir(parents=True, exist_ok=True)
+
+    def fat(archs):
+        head = struct.pack(">II", 0xCAFEBABE, len(archs))
+        for arch in archs:
+            head += struct.pack(">IIIII", cpu[arch], 0, 0, 0, 0)
+        return head + b"\0" * 64
+
+    (macos / "Hollow Knight Silksong").write_bytes(fat(game_archs))
+    (folder / "libdoorstop.dylib").write_bytes(fat(loader_archs))
+    (folder / "run_bepinex.sh").write_text("#!/bin/sh\n")
+    return folder
+
+
 def test_linux_native(tmp):
     home = tmp / "linhome"
     steam = steam_library(home / ".local/share/Steam")
@@ -332,6 +369,39 @@ def test_launch(tmp):
           calls and calls[0]["command"][2] == plat.MACOS_APP, str(calls))
     check("launch: macos native says mods are loaded", "mods loaded" in how, how)
 
+    # 4b. Apple Silicon with an x86_64-only loader: run under Rosetta.
+    rosetta = fake_mac_game(home / "Games/rosetta/Hollow Knight Silksong",
+                            ["x86_64", "arm64"], ["x86_64"])
+    calls, record = spy()
+    with Pretend(plat.MACOS, home, spawn=record, apple_silicon=lambda: True):
+        original = game_mod.ROSETTA
+        game_mod.ROSETTA = rosetta / "run_bepinex.sh"       # any file that exists
+        try:
+            how = game_mod.launch(FakeConf(rosetta))
+        finally:
+            game_mod.ROSETTA = original
+    check("launch: apple silicon runs the loader under Rosetta",
+          calls and calls[0]["command"][:2] == ["arch", "-x86_64"], str(calls))
+    check("launch: apple silicon says so", "Rosetta" in how, how)
+
+    # 4c. Intel Mac: the same install runs natively.
+    calls, record = spy()
+    with Pretend(plat.MACOS, home, spawn=record, apple_silicon=lambda: False):
+        game_mod.launch(FakeConf(rosetta))
+    check("launch: intel mac runs the script directly",
+          calls and calls[0]["command"][0] == "/bin/sh", str(calls))
+
+    # 4d. A loader that can't match the game: refuse, with a reason.
+    mismatch = fake_mac_game(home / "Games/mismatch/Hollow Knight Silksong",
+                             ["arm64"], ["x86_64"])
+    with Pretend(plat.MACOS, home, spawn=spy()[1], apple_silicon=lambda: True):
+        try:
+            game_mod.launch(FakeConf(mismatch))
+            check("launch: arm64-only game with x86_64 loader refuses", False)
+        except game_mod.LaunchError as error:
+            check("launch: arm64-only game with x86_64 loader refuses",
+                  "can't load" in str(error), str(error))
+
     # 5. macOS build with no loader: fall back to opening the bundle.
     bare_mac = macos_install(home / "Games/macbare/Hollow Knight Silksong")
     calls, record = spy()
@@ -375,11 +445,31 @@ def test_launch(tmp):
     equal("launch: macos reports the wrapper name", how, "Silksong.app")
 
     # 9. Steam launch options: the one thing Beastfly can only tell you about.
-    conf = FakeConf(linux_game)
+    steam_game = linux_install(home / ".local/share/Steam/steamapps/common/"
+                                      "Hollow Knight Silksong")
+    steam_script = steam_game / "run_bepinex.sh"
+    steam_script.write_text("#!/bin/sh\n")
     with Pretend(plat.LINUX, home):
-        options = game_mod.steam_launch_options(conf)
+        options = game_mod.steam_launch_options(FakeConf(steam_game))
+        not_steam = game_mod.steam_launch_options(FakeConf(linux_game))
     check("launch: steam launch options quote the script",
-          options == '"%s" %%command%%' % script, str(options))
+          options == '"%s" %%command%%' % steam_script, str(options))
+    equal("launch: no steam options for a copy outside Steam", not_steam, None)
+
+    # 10. Proton: Wine has to be told to use BepInEx's winhttp.dll.
+    proton_game = windows_install(home / ".local/share/Steam/steamapps/common/"
+                                         "Hollow Knight Silksong Proton")
+    with Pretend(plat.LINUX, home):
+        options = game_mod.steam_launch_options(FakeConf(proton_game))
+    equal("launch: proton launch options override winhttp", options,
+          'WINEDLLOVERRIDES="winhttp=n,b" %command%')
+
+    # 11. Wine launches carry the override in the environment too.
+    calls, record = spy()
+    with Pretend(plat.LINUX, home, spawn=record, wine_command=lambda: "/usr/bin/wine"):
+        game_mod.launch(FakeConf(wine_game))
+    check("launch: wine gets WINEDLLOVERRIDES=winhttp=n,b",
+          calls and "winhttp=n,b" in calls[0]["env"].get("WINEDLLOVERRIDES", ""), str(calls))
 
 
 def test_vdf_parsing(tmp):
@@ -401,6 +491,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="beastfly-platforms-") as scratch:
         tmp = Path(scratch)
         for test in (test_build_detection, test_windows_host, test_macos_wrapper,
+                     test_macos_documents_wineskin,
                      test_macos_native, test_linux_native, test_linux_proton,
                      test_linux_wine_prefix, test_launch, test_vdf_parsing):
             test(tmp)

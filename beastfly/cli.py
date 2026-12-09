@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import config as cfg
 from . import deps as deps_mod
+from . import doctor as doctor_mod
 from . import game as game_mod
 from . import mods as mods_mod
 from . import picker
@@ -16,6 +17,7 @@ from . import prompt as prompt_mod
 from . import saves as saves_mod
 from . import ui
 from .config import Config, find_bepinex, find_installs
+from .ui import ago as _ago, size as _bytes
 from .profiles import Profiles, ProfileError
 from .sources import nexus, thunderstore
 
@@ -44,6 +46,9 @@ class App:
 
     def require_game(self):
         if not self.conf.configured:
+            if self.conf["game_path"] and relocate(self):
+                ensure_bepinex(self)
+                return True
             ui.fail("No game path configured yet. Run " + ui.accent("/setup") + ".")
             return False
         ensure_bepinex(self)
@@ -54,17 +59,34 @@ class App:
         matches = mods_mod.find(self.mods(), query)
         if not matches:
             ui.fail("No installed mod matching " + ui.bold(query) + ".")
-            near = [m.id for m in self.mods()][:0]
-            if near:
-                ui.info("Did you mean: " + ", ".join(near))
+            ui.info("/ls lists what's installed.")
             return None
         if len(matches) == 1:
             return matches[0]
         return ui.choose(
             "Which mod to %s?" % action,
-            matches[:9],
-            lambda m: "%s %s" % (ui.state(m.enabled), m.id),
+            matches[:12],
+            lambda m: ("%s %s" % (ui.state(m.enabled), m.name or m.id),
+                       " ".join(x for x in (m.version, m.id) if x)),
         )
+
+    def pending_updates(self):
+        """{mod id: newer version} from the cached Thunderstore index only.
+
+        Never touches the network, so it's safe for startup and list views.
+        """
+        listing = thunderstore.cached(self.conf)
+        if not listing:
+            return {}
+        by_name = {thunderstore.full_name(p).lower(): p for p in listing}
+        out = {}
+        for mod in self.mods():
+            if mod.source != "thunderstore" or not mod.source_id or not mod.version:
+                continue
+            package = by_name.get(mod.source_id.replace("/", "-").lower())
+            if package and thunderstore.is_newer(thunderstore.version_of(package), mod.version):
+                out[mod.id] = thunderstore.version_of(package)
+        return out
 
     # ------------------------------------------------------------ dispatch
 
@@ -72,8 +94,9 @@ class App:
         line = line.strip()
         if not line:
             return
-        if line.startswith("/"):
-            line = line[1:]
+        line = line.lstrip("/").strip()
+        if not line:
+            return
         parts = line.split()
         name, args = parts[0].lower(), parts[1:]
 
@@ -136,53 +159,42 @@ class App:
             self.dispatch(line)
 
     def startup_report(self):
+        print()
         if not self.conf.configured:
-            print()
-            ui.note("First run - no game found yet. Type " + ui.accent("/setup") + " to begin.")
+            ui.note("No game set up yet. Type " + ui.accent("/setup") + " to find Silksong.")
             print()
             return
         installed = self.mods()
         enabled = sum(1 for m in installed if m.enabled)
-        drifted = ui.warn("*") if self.profiles.modified(installed) else ""
-        ui.info("%s%s  ·  %s, %d enabled  ·  %s" % (
-            ui.bold(self.profiles.active), drifted,
-            ui.plural(len(installed), "mod"),
-            enabled,
-            "BepInEx ok" if self.conf.bepinex_installed else "BepInEx missing",
-        ))
+        drifted = ui.warn(" *") if self.profiles.modified(installed) else ""
+        build = plat.build_of(self.conf.game)
+        where = {plat.WINDOWS: "Windows", plat.MACOS: "macOS",
+                 plat.LINUX: "Linux"}.get(build, "unknown")
+        if build and not plat.runs_natively(build):
+            where += " build via " + (self.conf.wrapper.name if self.conf.wrapper
+                                      else "Wine")
+        loader = (ui.ok("BepInEx ready") if self.conf.bepinex_installed
+                  else ui.bad("BepInEx missing"))
+        print("  " + ui.accent(ui.ACTIVE) + " " + ui.bold(ui.white(self.profiles.active))
+              + drifted + ui.grey("  ·  %d of %s on  ·  " % (
+                  enabled, ui.plural(len(installed), "mod")))
+              + loader + ui.grey("  ·  " + where))
         if not self.conf.bepinex_installed:
             # Nothing else works without the loader, so deal with it before
             # showing update counts and a prompt.
             print()
             ensure_bepinex(self)
         if self.conf["show_update_notifications"] and self.conf["check_updates"]:
-            pending = self.cached_update_count()
+            pending = self.pending_updates()
             if pending:
-                ui.note("%s available. Run /updates." % ui.plural(pending, "update"))
+                ui.note("%s available - %s." % (ui.plural(len(pending), "update"),
+                                                ui.accent("/updates")))
         # The slash menu is the whole interface, but a bare prompt doesn't
         # advertise it - the first thing to type has to be on screen.
         if sys.stdin.isatty():
-            ui.info("Type " + ui.accent("/") + " for the command menu, or "
-                    + ui.accent("/help") + ".")
+            ui.info("Type " + ui.accent("/") + ui.grey(" for commands, ")
+                    + ui.accent("/doctor") + ui.grey(" if mods aren't loading."))
         print()
-
-    def cached_update_count(self):
-        """Update count from the cached index only - never blocks startup."""
-        cache = cfg.CACHE_DIR / ("thunderstore-%s.json" % self.conf["thunderstore_community"])
-        if not cache.exists():
-            return 0
-        try:
-            index = thunderstore.index(self.conf)
-        except thunderstore.SourceError:
-            return 0
-        count = 0
-        for mod in self.mods():
-            if mod.source != "thunderstore" or not mod.source_id or not mod.version:
-                continue
-            package = index.get(mod.source_id.replace("/", "-").lower())
-            if package and thunderstore.version_of(package) != mod.version:
-                count += 1
-        return count
 
 
 # ==================================================================== MODS
@@ -193,7 +205,7 @@ def cmd_ls(app, args):
     installed = app.mods(refresh=True)
     if not installed:
         print()
-        ui.info("No mods installed. Use /add <mod> or /search <query>.")
+        ui.info("No mods installed. /search browses Thunderstore, /add installs.")
         print()
         return
 
@@ -202,29 +214,59 @@ def cmd_ls(app, args):
     listing = [m for m in installed
                if not (show_disabled_only and m.enabled)
                and not (show_enabled_only and not m.enabled)]
+    updates = app.pending_updates()
 
     enabled = sum(1 for m in installed if m.enabled)
     print()
-    print(ui.header("Installed mods  " + ui.grey("· " + app.profiles.active)))
+    print(ui.header("Mods  " + ui.grey("· profile " + app.profiles.active)))
     print()
 
-    group = object()
+    rows, group = [], object()
     for mod in listing:
         if mod.group != group:
             group = mod.group
             if group:
-                print("  " + ui.grey(group + "/"))
-        indent = "    " if mod.group else "  "
-        name = mod.name if mod.group else (mod.name or mod.id)
-        left = "%s%s %s" % (indent, ui.state(mod.enabled),
-                            ui.white(ui.truncate(name, 28)))
-        right = ui.pad(ui.truncate(mod.version or "", 9), 10) + mod.source
-        print(ui.pad(left, 34) + ui.grey(right))
+                rows.append([ui.grey(group + "/"), "", "", ""])
+        indent = "  " if mod.group else ""
+        name = mod.name or mod.id
+        label = indent + ui.state(mod.enabled) + " " + (
+            ui.white(name) if mod.enabled else ui.grey(name))
+        version = mod.version or ui.grey("—")
+        if mod.id in updates:
+            version = mod.version + ui.warn(" " + ui.UPDATE + " " + updates[mod.id])
+        rows.append([label, version, ui.grey(_source_label(mod)),
+                     ui.grey(ui.truncate(mod.description or "", 60))])
+    for line in ui.table(rows):
+        print(line)
 
     print()
-    ui.info("%s, %d enabled, %d disabled" % (
-        ui.plural(len(installed), "mod"), enabled, len(installed) - enabled))
+    summary = "%s · %d on · %d off" % (ui.plural(len(installed), "mod"), enabled,
+                                       len(installed) - enabled)
+    if updates:
+        summary += " · " + ui.warn("%s available" % ui.plural(len(updates), "update"))
+    ui.info(summary)
     print()
+
+
+def _source_label(mod):
+    return {"thunderstore": "thunderstore", "nexus": "nexus"}.get(mod.source, "manual")
+
+
+def _mod_row(mod, label, updates):
+    """A picker row for an installed mod, with its description as the detail."""
+    meta = " ".join(x for x in (mod.version, _source_label(mod)) if x)
+    badge = ""
+    if mod.id in updates:
+        badge = ui.warn(ui.UPDATE)
+        meta += "  " + ui.warn("→ " + updates[mod.id])
+    detail = mod.description or ""
+    if mod.dependencies:
+        names = [thunderstore.split_dependency(d)[0].split("-", 1)[-1]
+                 for d in mod.dependencies if not deps_mod.is_bepinex(d)]
+        if names:
+            detail = (detail + "  ·  " if detail else "") + "needs " + ", ".join(names)
+    return picker.Row(label, meta, checked=mod.enabled, payload=mod, detail=detail,
+                      badge=badge)
 
 
 def cmd_toggle(app, args):
@@ -239,20 +281,26 @@ def cmd_toggle(app, args):
 
     installed = app.mods(refresh=True)
     if not installed:
-        ui.info("No mods installed. Use /add to install some.")
+        ui.info("No mods installed. /search browses Thunderstore, /add installs.")
         return
     if not picker.available():
         return cmd_ls(app, [])
 
     labels = _label_for(installed)
-    rows = [picker.Row(labels[m.id],
-                       " ".join(x for x in (m.version, m.source) if x),
-                       checked=m.enabled, payload=m)
-            for m in installed]
-    header = (ui.bold(ui.white(app.profiles.active)) + ui.grey("  ·  ")
-              + ui.grey("%s installed" % ui.plural(len(installed), "mod")))
+    updates = app.pending_updates()
+    rows, group = [], object()
+    for mod in installed:
+        if mod.group != group:
+            group = mod.group
+            if group:
+                rows.append(picker.Row.section(group + "/"))
+        rows.append(_mod_row(mod, labels[mod.id], updates))
+    header = (ui.bold(ui.white("Mods")) + ui.grey("  ·  profile ")
+              + ui.white(app.profiles.active) + ui.grey("  ·  %s installed"
+                                                       % ui.plural(len(installed), "mod")))
 
-    result = picker.checklist(header, rows)
+    result = picker.checklist(header, rows, footer=(
+        "↑↓ move   space toggle   a all   n none   / filter   enter save   q cancel"))
     if result is None:
         ui.info("No changes.")
         return
@@ -260,6 +308,8 @@ def cmd_toggle(app, args):
 
     changed = []
     for row in result:
+        if row.heading:
+            continue
         mod = row.payload
         if row.checked != mod.enabled:
             if mods_mod.set_enabled(mod, row.checked, app.conf.bepinex):
@@ -269,15 +319,34 @@ def cmd_toggle(app, args):
         ui.info("No changes.")
         return
     for mod, enabled in changed:
-        print("  " + ui.state(enabled) + " " + (mod.name or mod.id))
-    ui.good("%s updated." % ui.plural(len(changed), "mod"))
+        print("  " + ui.state(enabled) + " " + (mod.name or mod.id)
+              + ui.grey("  " + ("on" if enabled else "off")))
 
     app.invalidate()
     if app.conf["remember_profile"]:
         app.profiles.store(app.profiles.active, app.mods(refresh=True))
-        ui.info("Saved to profile %s." % app.profiles.active)
+        ui.good("%s · saved to %s." % (ui.plural(len(changed), "change"),
+                                       app.profiles.active))
     else:
+        ui.good("%s updated." % ui.plural(len(changed), "mod"))
         _drift_hint(app)
+    _warn_new_gaps(app, [mod for mod, enabled in changed if enabled])
+
+
+def _warn_new_gaps(app, switched_on):
+    """After switching mods on, say if any of them now can't load."""
+    if not switched_on:
+        return
+    ids = {m.id for m in switched_on}
+    report = [(mod, gaps) for mod, gaps in deps_mod.audit(app.mods(), app.conf, True)
+              if mod.id in ids]
+    if not report:
+        return
+    print()
+    for mod, gaps in report:
+        ui.note("%s needs %s" % (mod.name or mod.id, ", ".join(
+            "%s (%s)" % (g["key"], g["problem"]) for g in gaps)))
+    ui.info("/missing fixes these.")
 
 
 def cmd_info(app, args):
@@ -397,17 +466,11 @@ def _toggle(app, args, enabled):
     if not touched:
         ui.fail("Couldn't rename any assemblies for %s. Is the game running?" % mod.id)
         return
-    ui.good("%s %s (%s)." % (mod.id, verb + "d", ui.plural(touched, "file")))
+    ui.good("%s %s." % (mod.name or mod.id, verb + "d"))
 
+    app.invalidate()
     if enabled:
-        gaps = deps_mod.missing(mod, app.mods(), app.conf)
-        if gaps:
-            ui.note("%s missing - %s may not load:"
-                    % (ui.plural(len(gaps), "dependency", "dependencies"), mod.name or mod.id))
-            _report_missing(app, [
-                {"dependency": g, "key": thunderstore.split_dependency(g)[0],
-                 "wanted": thunderstore.split_dependency(g)[1],
-                 "package": deps_mod.available(g, app.conf)} for g in gaps])
+        _warn_new_gaps(app, [mod])
     _drift_hint(app)
 
 
@@ -441,12 +504,22 @@ def cmd_remove(app, args):
 
 
 def _report_missing(app, gaps, indent="      "):
-    """Print each unmet dependency with somewhere to get it."""
+    """Print each unmet dependency with what's wrong and somewhere to get it."""
     for gap in gaps:
+        problem = gap.get("problem", "missing")
         wanted = ui.grey("  wants " + gap["wanted"]) if gap.get("wanted") else ""
-        where = (ui.grey("  on Thunderstore") if gap.get("package")
-                 else ui.grey("  not on Thunderstore"))
+        if problem == "disabled":
+            where = ui.warn("  installed but switched off")
+        elif problem == "outdated":
+            have = gap.get("installed")
+            where = ui.warn("  installed %s, too old" % (have.version if have else "?"))
+        elif gap.get("package"):
+            where = ui.grey("  on Thunderstore")
+        else:
+            where = ui.grey("  not on Thunderstore")
         print(indent + ui.bad(ui.OFF) + " " + ui.white(gap["key"]) + wanted + where)
+        if problem == "disabled":
+            continue
         for label, url in deps_mod.links(gap["dependency"], app.conf, gap.get("package")):
             print(indent + "    " + ui.grey(label + ": ") + url)
 
@@ -489,32 +562,92 @@ def _dependents(app, mod):
 
 
 def cmd_search(app, args):
-    if not args:
-        return usage("/search <query>")
-    query = " ".join(args)
-    ui.info("Searching Thunderstore...")
-    results = thunderstore.search(app.conf, query, limit=15)
-    ui.progress_done()
+    """Browse or search Thunderstore, and install straight from the list."""
+    query = " ".join(args).strip()
+    with ui.spinner("Loading the Thunderstore index..."):
+        results = (thunderstore.search(app.conf, query, limit=80) if query
+                   else thunderstore.browse(app.conf, limit=80))
     if not results:
         ui.fail("Nothing on Thunderstore matches " + ui.bold(query) + ".")
         return
 
-    installed = {m.source_id.replace("/", "-").lower()
-                 for m in app.mods() if m.source_id}
-    print()
-    print(ui.header("Thunderstore  " + ui.grey("· " + query)))
-    print()
+    installed = {}
+    if app.conf.configured:
+        for mod in app.mods():
+            if mod.source_id:
+                installed[mod.source_id.replace("/", "-").lower()] = mod
+
+    title = ("Thunderstore  " + ui.grey("· " + query) if query
+             else "Thunderstore  " + ui.grey("· most downloaded"))
+    if not picker.available() or not app.conf.configured:
+        _search_listing(title, results, installed)
+        return
+
+    rows = []
     for package in results:
         name = thunderstore.full_name(package)
         version = thunderstore.latest(package) or {}
-        mark = ui.ok(ui.ON) if name.lower() in installed else " "
-        print("  %s %s %s" % (mark, ui.white(ui.truncate(package.get("name", ""), 26)).ljust(26),
-                              ui.grey("%-9s %s" % (
-                                  ui.truncate(version.get("version_number", ""), 8),
-                                  ui.truncate(version.get("description", ""), max(10, ui.width() - 48))))))
+        have = installed.get(name.lower())
+        meta = "%s  %s ↓" % (version.get("version_number", ""),
+                             _count(thunderstore.downloads(package)))
+        badge = ""
+        if have is not None:
+            newer = thunderstore.is_newer(version.get("version_number"), have.version)
+            badge = ui.warn(ui.UPDATE) if newer else ui.ok(ui.ON)
+        detail = "%s  ·  by %s" % (version.get("description") or "", package.get("owner", ""))
+        deps = [d for d in thunderstore.dependencies(package) if not deps_mod.is_bepinex(d)]
+        if deps:
+            detail += "  ·  needs " + ", ".join(
+                thunderstore.split_dependency(d)[0].split("-", 1)[-1] for d in deps)
+        rows.append(picker.Row(package.get("name", name), meta, payload=package,
+                               detail=detail, badge=badge))
+
+    header = ui.bold(ui.white(title)) + ui.grey("  ·  ✓ installed  ↑ update")
+    result = picker.checklist(header, rows, footer=(
+        "↑↓ move   space mark   / filter   enter install marked   q cancel"))
+    if result is None:
+        ui.info("Nothing installed.")
+        return
+    chosen = [row.payload for row in result if row.checked]
+    if not chosen:
+        ui.info("Nothing marked - press space on a mod to mark it.")
+        return
+    if not app.require_game():
+        return
+    for package in chosen:
+        try:
+            _install_package(app, package)
+        except (thunderstore.SourceError, mods_mod.InstallError) as error:
+            ui.fail("%s: %s" % (thunderstore.full_name(package), error))
+    app.invalidate()
+
+
+def _search_listing(title, results, installed):
+    """Plain-text results, for pipes and for before /setup."""
     print()
-    ui.info("%s found. Install with /add <name>." % ui.plural(len(results), "result"))
+    print(ui.header(title))
     print()
+    rows = []
+    for package in results[:25]:
+        version = thunderstore.latest(package) or {}
+        mark = ui.ok(ui.ON) if thunderstore.full_name(package).lower() in installed else " "
+        rows.append([mark + " " + ui.white(package.get("name", "")),
+                     ui.grey(version.get("version_number", "")),
+                     ui.grey(_count(thunderstore.downloads(package)) + " ↓"),
+                     ui.grey(version.get("description", ""))])
+    for line in ui.table(rows):
+        print(line)
+    print()
+    ui.info("%s. Install with /add <name>." % ui.plural(len(results), "result"))
+    print()
+
+
+def _count(number):
+    if number >= 1000000:
+        return "%.1fM" % (number / 1000000.0)
+    if number >= 1000:
+        return "%.1fk" % (number / 1000.0) if number < 10000 else "%dk" % (number // 1000)
+    return str(number)
 
 
 def cmd_add(app, args):
@@ -531,12 +664,21 @@ def cmd_add(app, args):
     prefer_local = "--local" in args
     prefer_remote = "--thunderstore" in args or "--remote" in args
 
+    # A path dragged into the terminal: install exactly that.
+    typed = cfg.clean_typed_path(query)
+    if not prefer_remote and typed.is_absolute() and typed.exists():
+        _install_local(app, typed)
+        app.invalidate()
+        return
+
     candidates = []
     if not prefer_remote:
         candidates += [("local", path) for path in _local_candidates(app, query)]
     if not prefer_local:
         try:
-            for package in thunderstore.search(app.conf, query, limit=6):
+            with ui.spinner("Searching Thunderstore..."):
+                found = thunderstore.search(app.conf, query, limit=8)
+            for package in found:
                 candidates.append(("thunderstore", package))
         except thunderstore.SourceError as error:
             if not candidates:
@@ -548,16 +690,25 @@ def cmd_add(app, args):
         ui.info("Looked in %s and on Thunderstore." % app.conf.downloads)
         return
 
+    # An exact Thunderstore name match is what was meant - don't ask.
+    exact = [value for kind, value in candidates if kind == "thunderstore"
+             and mods_mod._norm(value.get("name", "")) == mods_mod._norm(query)]
+    if len(exact) == 1 and not any(kind == "local" for kind, _ in candidates):
+        _install_package(app, exact[0])
+        app.invalidate()
+        return
+
     def render(item):
         kind, value = item
         if kind == "local":
             size = _human_size(value)
-            return "%s %s" % (ui.white(ui.truncate(value.name, 40)),
-                              ui.grey("Downloads" + (" · " + size if size else "")))
-        return "%s %s" % (ui.white(ui.truncate(thunderstore.full_name(value), 40)),
-                          ui.grey("Thunderstore · " + thunderstore.version_of(value)))
+            return (ui.white(value.name), "Downloads" + (" · " + size if size else ""))
+        version = thunderstore.latest(value) or {}
+        return (ui.white(thunderstore.full_name(value)),
+                "Thunderstore · %s · %s" % (version.get("version_number", ""),
+                                            ui.truncate(version.get("description", ""), 50)))
 
-    chosen = ui.choose("Install which?", candidates[:9], render)
+    chosen = ui.choose("Install which?", candidates[:12], render, always=True)
     if chosen is None:
         ui.info("Cancelled.")
         return
@@ -651,7 +802,7 @@ def _local_candidates(app, query):
 
 
 def _install_local(app, path):
-    label = ui.truncate(path.name, 22)
+    label = ui.truncate(path.name, 24)
     mod = mods_mod.install_archive(
         path, app.conf,
         on_progress=lambda done, total: ui.progress(label, done, total))
@@ -659,78 +810,150 @@ def _install_local(app, path):
     _post_install(app, mod, resolve_deps=True)
 
 
-def _install_package(app, package, version=None, quiet=False):
+def _download_and_install(app, package, version_data=None):
+    """Fetch one package and unpack it, replacing any older copy cleanly."""
     name = thunderstore.full_name(package)
-    version_data = version or thunderstore.latest(package)
+    version_data = version_data or thunderstore.latest(package)
     if version_data is None:
         raise thunderstore.SourceError("%s has no published versions." % name)
     number = version_data.get("version_number", "")
-
     with tempfile.TemporaryDirectory(prefix="beastfly-") as scratch:
         archive = Path(scratch) / ("%s-%s.zip" % (name, number))
-        label = ui.truncate(name, 22)
-        thunderstore.download(package, archive, version_data,
-                              on_progress=lambda d, t: ui.progress(label, d, t))
-        ui.progress_done()
-        mod = mods_mod.install_archive(
+        label = ui.truncate(package.get("name", name), 24)
+        try:
+            thunderstore.download(package, archive, version_data,
+                                  on_progress=lambda d, t: ui.progress(label, d, t))
+        finally:
+            ui.progress_done()
+        return mods_mod.install_archive(
             archive, app.conf, mod_id=name, source="thunderstore",
             source_id="%s/%s" % (package.get("owner", ""), package.get("name", "")),
             version=number)
-    if not quiet:
-        _post_install(app, mod, resolve_deps=True, package=package, version=version_data)
+
+
+def _install_package(app, package, version=None, quiet=False, as_dependency=False):
+    """Install a Thunderstore package and, unless `quiet`, its whole dependency tree."""
+    if quiet:
+        mod = _download_and_install(app, package, version)
+        _settle(app, mod)
+        return mod
+
+    index = deps_mod.installed_index(app.mods(refresh=True))
+
+    def satisfied(dependency):
+        found, _, wanted = deps_mod.resolve(dependency, index)
+        return found is not None and thunderstore.satisfies(found.version, wanted)
+
+    if app.conf["auto_install_deps"]:
+        order, unavailable = thunderstore.closure(app.conf, package, skip=satisfied)
+    else:
+        order, unavailable = [package], []
+    needed = order[:-1]
+    if needed:
+        ui.info("%s also needs %s: %s" % (
+            package.get("name"), ui.plural(len(needed), "dependency", "dependencies"),
+            ", ".join(p.get("name", "") for p in needed)))
+
+    mod = None
+    for current in order:
+        is_target = current is package
+        try:
+            installed = _download_and_install(app, current, version if is_target else None)
+        except (thunderstore.SourceError, mods_mod.InstallError) as error:
+            if is_target:
+                raise
+            ui.fail("Dependency %s failed: %s" % (thunderstore.full_name(current), error))
+            continue
+        _settle(app, installed, dependency=as_dependency or not is_target)
+        if is_target:
+            mod = installed
+        else:
+            ui.good("%s %s" % (installed.name or installed.id, ui.grey(installed.version
+                                                                     + "  dependency")))
+    if mod is not None:
+        verb = "Reinstalled" if mod.replaced else "Installed"
+        ui.good("%s %s %s" % (verb, ui.bold(mod.name or mod.id), ui.grey(mod.version)))
+
+    if not app.conf["auto_install_deps"]:
+        _report_gaps_after_install(app, mod)
+    elif unavailable:
+        ui.note("%s not on Thunderstore - download by hand:"
+                % ui.plural(len(unavailable), "dependency", "dependencies"))
+        _report_missing(app, [_gap(d, app) for d in unavailable])
     return mod
 
 
-def _post_install(app, mod, resolve_deps=False, package=None, version=None):
-    ui.good("Installed %s%s." % (mod.id, " " + mod.version if mod.version else ""))
-    app.invalidate()
+def _settle(app, mod, dependency=False):
+    """Put a freshly unpacked mod into the right enabled state and profiles.
 
-    enabled = app.conf["auto_enable_new"]
+    A reinstall keeps whatever state the old copy was in. A new mod follows
+    the auto-enable setting and belongs to the active profile only - except a
+    dependency, which stays on everywhere, because a shared library switched
+    off in one profile would quietly break whatever needed it there.
+    """
+    app.invalidate()
+    if mod.replaced:
+        if not mod.was_enabled:
+            mods_mod.set_enabled(mod, False, app.conf.bepinex)
+        return
+    enabled = True if dependency else app.conf["auto_enable_new"]
     if not enabled:
         mods_mod.set_enabled(mod, False, app.conf.bepinex)
-        ui.info("Left disabled (auto-enable is off).")
-    # New mods belong to the profile that installed them, not to every profile.
-    app.profiles.scope_to_active(mod.id, enabled)
+    if not dependency:
+        app.profiles.scope_to_active(mod.id, enabled)
 
+
+def _gap(dependency, app):
+    key, wanted = thunderstore.split_dependency(dependency)
+    return {"dependency": dependency, "key": key, "wanted": wanted,
+            "package": deps_mod.available(dependency, app.conf), "problem": "missing"}
+
+
+def _report_gaps_after_install(app, mod):
+    if mod is None:
+        return
+    gaps = deps_mod.missing(mod, app.mods(refresh=True), app.conf)
+    if gaps:
+        ui.note("%s missing (auto-install is off):"
+                % ui.plural(len(gaps), "dependency", "dependencies"))
+        _report_missing(app, [_gap(g, app) for g in gaps])
+
+
+def _post_install(app, mod, resolve_deps=False):
+    """After installing from a file: settle state, then chase its dependencies."""
+    _settle(app, mod)
+    verb = "Reinstalled" if mod.replaced else "Installed"
+    ui.good("%s %s %s" % (verb, ui.bold(mod.name or mod.id), ui.grey(mod.version or "")))
+    if not mod.enabled and not mod.was_enabled:
+        ui.info("Left disabled (auto-enable is off).")
     if not resolve_deps:
         return
-    declared = thunderstore.dependencies(package, version) if package \
-        else deps_mod.dependencies_of(mod, app.conf)
-    pending = []
+
+    declared = deps_mod.dependencies_of(mod, app.conf)
     index = deps_mod.installed_index(app.mods(refresh=True))
+    pending = []
     for dependency in declared:
         if deps_mod.is_bepinex(dependency):
             if not app.conf.bepinex_installed:
                 ui.note("This mod needs BepInEx. Run /setup to install it.")
             continue
-        resolved, key, _ = deps_mod.resolve(dependency, index)
-        if resolved is None:
+        found, _, wanted = deps_mod.resolve(dependency, index)
+        if found is None or not thunderstore.satisfies(found.version, wanted):
             pending.append(dependency)
-
     if not pending:
         return
 
-    gaps = []
-    for dependency in pending:
-        key, wanted = thunderstore.split_dependency(dependency)
-        gaps.append({"dependency": dependency, "key": key, "wanted": wanted,
-                     "package": deps_mod.available(dependency, app.conf)})
-
+    gaps = [_gap(d, app) for d in pending]
     if not app.conf["auto_install_deps"]:
         ui.note("%s missing (auto-install is off):"
                 % ui.plural(len(gaps), "dependency", "dependencies"))
         _report_missing(app, gaps)
         return
-
     for gap in [g for g in gaps if g["package"]]:
-        ui.info("Installing dependency " + gap["key"] + "...")
         try:
-            dependency_mod = _install_package(app, gap["package"], quiet=True)
-            ui.good("Installed %s %s." % (dependency_mod.id, dependency_mod.version))
-            app.invalidate()
+            _install_package(app, gap["package"], as_dependency=True)
         except (thunderstore.SourceError, mods_mod.InstallError) as error:
             ui.fail("Dependency %s failed: %s" % (gap["key"], error))
-
     unavailable = [g for g in gaps if not g["package"]]
     if unavailable:
         ui.note("%s not on Thunderstore - download by hand:"
@@ -742,76 +965,97 @@ def cmd_missing(app, args):
     if not app.require_game():
         return
     installed = app.mods(refresh=True)
-    report = deps_mod.audit(installed, app.conf)
+    with ui.spinner("Checking dependencies..."):
+        report = deps_mod.audit(installed, app.conf)
 
     print()
-    print(ui.header("Missing dependencies"))
+    print(ui.header("Dependencies"))
     print()
     if not report:
         ui.good("Every installed mod has what it needs.")
         print()
         return
 
-    installable, needs_bepinex = {}, False
+    installable, to_enable, needs_bepinex = {}, {}, False
     for mod, gaps in report:
-        status = "enabled" if mod.enabled else "disabled"
-        print("  " + ui.white(mod.name or mod.id) + ui.grey("  " + status))
+        status = ui.ok("on") if mod.enabled else ui.grey("off")
+        print("  " + ui.white(mod.name or mod.id) + "  " + status)
         _report_missing(app, gaps)
         print()
         for gap in gaps:
             if gap["key"] == "BepInEx":
                 needs_bepinex = True
+            elif gap["problem"] == "disabled":
+                to_enable[gap["installed"].id] = gap["installed"]
             elif gap["package"]:
                 installable[thunderstore.full_name(gap["package"])] = gap["package"]
 
     ui.info("%s with unmet dependencies." % ui.plural(len(report), "mod"))
     if needs_bepinex:
         ui.note("BepInEx itself is missing - run /setup to install it.")
-    if not installable:
+
+    if to_enable:
+        print()
+        if ui.confirm("Switch on %s that other mods need (%s)?" % (
+                ui.plural(len(to_enable), "disabled dependency", "disabled dependencies"),
+                ", ".join(m.name or m.id for m in to_enable.values())), True):
+            for mod in to_enable.values():
+                mods_mod.set_enabled(mod, True, app.conf.bepinex)
+            app.invalidate()
+            ui.good("Enabled %s." % ui.plural(len(to_enable), "mod"))
+
+    if installable:
+        print()
+        if ui.confirm("Install %s from Thunderstore (%s)?" % (
+                ui.plural(len(installable), "dependency", "dependencies"),
+                ", ".join(p.get("name", "") for p in installable.values())), True):
+            for package in installable.values():
+                try:
+                    _install_package(app, package, as_dependency=True)
+                except (thunderstore.SourceError, mods_mod.InstallError) as error:
+                    ui.fail("%s: %s" % (thunderstore.full_name(package), error))
+            app.invalidate()
+    elif not to_enable:
         ui.info("None of the gaps are on Thunderstore; use the links above.")
         print()
         return
 
-    print()
-    if not ui.confirm("Install %s from Thunderstore?"
-                      % ui.plural(len(installable), "dependency", "dependencies"), True):
-        print()
-        return
-
-    for package in installable.values():
-        try:
-            fresh = _install_package(app, package, quiet=True)
-            ui.good("Installed %s %s." % (fresh.id, fresh.version or ""))
-            app.invalidate()
-        except (thunderstore.SourceError, mods_mod.InstallError) as error:
-            ui.fail("%s: %s" % (thunderstore.full_name(package), error))
-
     remaining = deps_mod.audit(app.mods(refresh=True), app.conf)
     print()
     if remaining:
-        ui.note("%s still has gaps - run /missing again."
+        ui.note("%s still has gaps - see the links above."
                 % ui.plural(len(remaining), "mod"))
     else:
         ui.good("All dependencies satisfied.")
     print()
 
 
-def _apply_update(app, mod, package, current, latest):
-    was_enabled = mod.enabled
-    ui.info("%s -> %s" % (current or "unknown", latest))
-    mods_mod.remove(mod, app.conf.bepinex)
-    fresh = _install_package(app, package, quiet=True)
-    if not was_enabled:
+def _apply_update(app, mod, package):
+    """Install the newer version, then retire the old copy if it lived elsewhere.
+
+    The download happens before anything on disk changes, and install_archive
+    keeps the old copy until the new one has unpacked, so a failed update
+    leaves the working version exactly where it was.
+    """
+    fresh = _download_and_install(app, package)
+    if fresh.id != mod.id:
+        # Installed by hand under a different folder name: remove that copy
+        # now that the new one is safely in place, or BepInEx loads both.
+        if not mod.enabled:
+            mods_mod.set_enabled(fresh, False, app.conf.bepinex)
+        mods_mod.remove(mod, app.conf.bepinex)
+        app.profiles.rename_mod(mod.id, fresh.id)
+    elif fresh.replaced and not fresh.was_enabled:
         mods_mod.set_enabled(fresh, False, app.conf.bepinex)
     app.invalidate()
-    ui.good("Updated %s to %s." % (fresh.id, fresh.version or latest))
+    return fresh
 
 
 def _report_nexus(app, mod, current, latest):
-    ui.note("%s: %s -> %s available on Nexus."
-            % (mod.name or mod.id, current or "?", latest))
-    ui.info("Nexus blocks API downloads, so grab it here, then /add it:")
-    ui.info("  " + nexus.page_url(app.conf, mod.source_id))
+    print("  " + ui.warn(ui.UPDATE) + " " + ui.white(mod.name or mod.id)
+          + ui.grey("  %s → " % (current or "?")) + ui.warn(latest) + ui.grey("  nexus"))
+    ui.info("    Nexus blocks API downloads. Grab it here, then /add it:")
+    ui.info("    " + nexus.page_url(app.conf, mod.source_id))
 
 
 def _check_one(app, mod):
@@ -841,45 +1085,52 @@ def cmd_updates(app, args):
     print()
     print(ui.header("Updates"))
     print()
-    if not checkable:
-        ui.info("No mods Beastfly can version-check right now.")
-        _manual_hint(app, manual, blocked)
-        return
 
-    ui.info("Checking %s..." % ui.plural(len(checkable), "mod"))
     outdated, errors = [], []
-    for mod in checkable:
+    loader_update = None
+    with ui.spinner("Checking %s..." % ui.plural(len(checkable), "mod")):
         try:
-            result = _check_one(app, mod)
-        except nexus.NexusError as error:
-            errors.append((mod, str(error)))
-            continue
-        if result is None:
-            continue
-        current, latest, package = result
-        if latest and current and latest != current:
-            outdated.append((mod, current, latest, package))
-    ui.progress_done()
-    print()
+            thunderstore.fetch(app.conf, force="--refresh" in args or "-r" in args)
+        except thunderstore.SourceError as error:
+            errors.append((None, str(error)))
+        for mod in checkable:
+            try:
+                result = _check_one(app, mod)
+            except (nexus.NexusError, thunderstore.SourceError) as error:
+                errors.append((mod, str(error)))
+                continue
+            if result is None:
+                continue
+            current, latest, package = result
+            if thunderstore.is_newer(latest, current):
+                outdated.append((mod, current, latest, package))
+        loader_update = _bepinex_update(app)
 
-    if not outdated:
-        ui.good("Everything is up to date.")
+    if not outdated and not loader_update:
+        ui.good("Everything is up to date." if checkable
+                else "No mods Beastfly can version-check right now.")
+    rows = []
     for mod, current, latest, _ in outdated:
-        print("  " + ui.warn(ui.UPDATE) + " "
-              + ui.pad(ui.white(ui.truncate(mod.name or mod.id, 28)), 30)
-              + ui.grey("%s -> " % current) + ui.warn(latest)
-              + ui.grey("  " + mod.source))
+        rows.append([ui.warn(ui.UPDATE) + " " + ui.white(mod.name or mod.id),
+                     ui.grey(current + " →"), ui.warn(latest), ui.grey(mod.source)])
+    if loader_update:
+        rows.append([ui.warn(ui.UPDATE) + " " + ui.white("BepInEx pack"),
+                     ui.grey(loader_update[0] + " →"), ui.warn(loader_update[1]),
+                     ui.grey("loader")])
+    for line in ui.table(rows):
+        print(line)
     for mod, message in errors:
-        print("  " + ui.bad(ui.OFF) + " "
-              + ui.pad(ui.truncate(mod.id, 28), 30) + ui.grey(message))
+        print("  " + ui.bad(ui.OFF) + " " + (ui.white(mod.name or mod.id) + "  " if mod else "")
+              + ui.grey(message))
 
     print()
     _manual_hint(app, manual, blocked)
-    if not outdated:
+    if not outdated and not loader_update:
         print()
         return
 
-    thunderstore_updates = [row for row in outdated if row[0].source == "thunderstore"]
+    thunderstore_updates = [row for row in outdated if row[0].source == "thunderstore"
+                            and row[3] is not None]
     nexus_updates = [row for row in outdated if row[0].source == "nexus"]
 
     if thunderstore_updates:
@@ -887,16 +1138,47 @@ def cmd_updates(app, args):
         if auto or ui.confirm("Update %s from Thunderstore?" % ui.plural(
                 len(thunderstore_updates), "mod"), True):
             for mod, current, latest, package in thunderstore_updates:
-                if package is None:
-                    continue
                 try:
-                    _apply_update(app, mod, package, current, latest)
-                except (thunderstore.SourceError, mods_mod.InstallError) as error:
-                    ui.fail("%s: %s" % (mod.id, error))
+                    fresh = _apply_update(app, mod, package)
+                    ui.good("%s %s" % (fresh.name or fresh.id,
+                                       ui.grey(current + " → ") + ui.ok(fresh.version or latest)))
+                except (thunderstore.SourceError, mods_mod.InstallError,
+                        mods_mod.UnsafePath, OSError) as error:
+                    ui.fail("%s: %s - the old version is still installed."
+                            % (mod.name or mod.id, error))
             app.invalidate()
+    if loader_update:
+        print()
+        if ui.confirm("Update the BepInEx pack to %s? Your BepInEx settings are kept."
+                      % loader_update[1], True):
+            _install_bepinex(app, quiet=True)
+    if nexus_updates:
+        print()
     for mod, current, latest, _ in nexus_updates:
         _report_nexus(app, mod, current, latest)
     print()
+
+
+def _bepinex_update(app):
+    """(installed, newer) if Beastfly installed the pack and there's a newer one."""
+    recorded = app.conf["bepinex_pack"]
+    if not recorded or not app.conf.bepinex_installed:
+        return None
+    try:
+        package = mods_mod.find_bepinex_package(app.conf)
+    except thunderstore.SourceError:
+        return None
+    if package is None:
+        return None
+    name, _, version = recorded.partition(" ")
+    latest = thunderstore.version_of(package)
+    if name.lower() != thunderstore.full_name(package).lower():
+        # A different pack is now the recommended one (the old one was
+        # deprecated): that's an update too.
+        return (recorded, "%s %s" % (thunderstore.full_name(package), latest))
+    if thunderstore.is_newer(latest, version):
+        return (version, latest)
+    return None
 
 
 def _manual_hint(app, manual, blocked=()):
@@ -1104,10 +1386,26 @@ def cmd_launch(app, args):
         except OSError as error:
             ui.note("Couldn't back up saves: %s" % error)
 
+    _launch_preflight(app)
     how = game_mod.launch(app.conf)
-    ui.good("Launching Silksong via %s with %s."
-            % (ui.grey(how), ui.plural(len(enabled), "mod")))
-    ui.info("Check /logs once it's up if a mod doesn't load.")
+    ui.good("Launching Silksong with %s  %s"
+            % (ui.plural(len(enabled), "mod"), ui.grey("via " + how)))
+    ui.info("Mods not showing up? /doctor checks everything, /logs shows the log.")
+
+
+def _launch_preflight(app):
+    """Cheap checks for the silent failures, said before the game hides them."""
+    build = plat.build_of(app.conf.game)
+    if build == plat.WINDOWS and plat.HOST != plat.WINDOWS:
+        drive_c = plat.prefix_of(app.conf.game)
+        if drive_c is not None and plat.winhttp_override(drive_c) != "native" \
+                and app.conf.wrapper is not None:
+            ui.note("This prefix may not load BepInEx's winhttp.dll - /doctor can fix it.")
+    if build == plat.MACOS and plat.HOST == plat.MACOS:
+        for name in ("run_bepinex.sh", "libdoorstop.dylib"):
+            path = app.conf.game / name
+            if plat.is_file(path) and plat.quarantined(path):
+                plat.clear_quarantine([path])
 
 
 def cmd_backup(app, args):
@@ -1270,14 +1568,6 @@ def _backup_restore(app):
     ui.info("If the result looks wrong, /backup restore that one to undo.")
 
 
-def _bytes(size):
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024:
-            return "%.0f %s" % (size, unit)
-        size /= 1024.0
-    return "%.1f TB" % size
-
-
 def cmd_path(app, args):
     print()
     print(ui.header("Paths"))
@@ -1307,8 +1597,17 @@ def cmd_path(app, args):
         note = "runs natively" if build == plat.HOST else "needs a compatibility layer"
         print("    " + ui.pad(ui.white("Build"), 13)
               + ui.grey("%s · %s" % (name, note)))
+    if build == plat.MACOS and plat.HOST == plat.MACOS:
+        plan = game_mod.mac_plan(app.conf)
+        if plan["game"]:
+            chip = "Apple Silicon" if plat.apple_silicon() else "Intel"
+            how = ("runs under Rosetta for mods" if plan["arch"]
+                   else plan["problem"].split("\n")[0] if plan["problem"] else "native")
+            print("    " + ui.pad(ui.white("Mac"), 13) + ui.grey(
+                "%s · game %s · %s" % (chip, "/".join(sorted(plan["game"])), how)))
     print("    " + ui.pad(ui.white("BepInEx"), 13)
-          + (ui.ok("installed") if app.conf.bepinex_installed else ui.bad("not installed")))
+          + (ui.ok("installed") + ui.grey("  " + app.conf["bepinex_pack"])
+             if app.conf.bepinex_installed else ui.bad("not installed")))
     age = game_mod.log_age(app.conf)
     if age is not None:
         print("    " + ui.pad(ui.white("Last log"), 13) + ui.grey(_ago(age)))
@@ -1326,7 +1625,7 @@ def _steam_hint(app):
     pasted in - so the least Beastfly can do is print it ready to copy.
     """
     options = game_mod.steam_launch_options(app.conf)
-    if not options or not game_mod.from_steam(app.conf.game):
+    if not options:
         return
     ui.info("Playing from Steam? Library → Silksong → Properties → Launch Options:")
     print("      " + ui.white(options))
@@ -1338,16 +1637,34 @@ def cmd_logs(app, args):
     if not app.require_game():
         return
     lines = 40
-    only_errors = "--errors" in args or "-e" in args
+    only_errors = "--errors" in args or "-e" in args or "errors" in args
     for arg in args:
         if arg.isdigit():
             lines = int(arg)
-    path, content = game_mod.read_log(app.conf, lines, only_errors)
+
+    path = None
+    label = "BepInEx log"
+    if "player" in args or "unity" in args:
+        path = game_mod.player_log(app.conf)
+        label = "Unity Player.log"
+        if path is None:
+            ui.fail("No Player.log found for this install yet.")
+            return
+    elif "summary" in args:
+        return _log_summary(app)
+
+    path, content = game_mod.read_log(app.conf, lines, only_errors, path=path)
     if path is None:
-        ui.fail("No BepInEx log yet. Launch the game once.")
+        ui.fail("No BepInEx log yet.")
+        player = game_mod.player_log(app.conf)
+        if player is not None:
+            ui.info("The game has run (Unity wrote Player.log), so BepInEx isn't starting.")
+            ui.info("/doctor works out why. /logs player shows Unity's own log.")
+        else:
+            ui.info("Launch the game once with /launch.")
         return
     print()
-    print(ui.header("BepInEx log  " + ui.grey("· " + _ago(game_mod.log_age(app.conf) or 0))))
+    print(ui.header(label + "  " + ui.grey("· " + _ago(game_mod.log_age(app.conf, path) or 0))))
     print()
     if not content:
         ui.info("Nothing to show." + (" (no errors logged)" if only_errors else ""))
@@ -1357,11 +1674,38 @@ def cmd_logs(app, args):
             colour = ui.bad
         elif "Warning" in line:
             colour = ui.warn
-        elif "Loading [" in line or "Loaded " in line:
+        elif "Loading [" in line or "Loaded " in line or "Chainloader" in line:
             colour = ui.white
         print("  " + colour(ui.truncate(line.rstrip(), ui.width() - 4)))
     print()
     ui.info(str(path))
+    if label.startswith("BepInEx"):
+        ui.info("/logs summary · /logs --errors · /logs player")
+    print()
+
+
+def _log_summary(app):
+    summary = game_mod.log_summary(app.conf)
+    if summary is None:
+        ui.fail("No BepInEx log yet.")
+        return
+    print()
+    print(ui.header("Last run  " + ui.grey("· " + _ago(game_mod.log_age(app.conf) or 0))))
+    print()
+    if summary["bepinex"]:
+        print(ui.field("BepInEx", summary["bepinex"], 12))
+    print(ui.field("Chainloader", "started" if summary["started"] else "never started", 12))
+    print()
+    rows = [[ui.ok(ui.ON) + " " + ui.white(name), ui.grey(version)]
+            for name, version in summary["loaded"]]
+    rows += [[ui.bad(ui.OFF) + " " + ui.white(name), ui.bad(ui.truncate(why, 70))]
+             for name, why in summary["failed"]]
+    for line in ui.table(rows):
+        print(line)
+    print()
+    ui.info("%d loaded, %d failed, %s logged." % (
+        len(summary["loaded"]), len(summary["failed"]),
+        ui.plural(summary["errors"], "error")))
     print()
 
 
@@ -1375,24 +1719,29 @@ def cmd_setup(app, args):
             "Game already set to %s. Change it?" % ui.grey(app.conf["game_path"]), False):
         pass
     else:
-        ui.info("Looking for Silksong...")
-        installs = find_installs()
+        with ui.spinner("Looking for Silksong..."):
+            installs = find_installs()
         chosen = None
         if installs:
+            ui.good("Found %s." % ui.plural(len(installs), "install"))
             chosen = ui.choose("Use which install?", installs,
-                               lambda i: "%s %s" % (ui.white(ui.truncate(str(i["game"]), 52)),
-                                                    ui.grey(cfg.describe_install(i))))
-        if chosen is None:
-            typed = ui.ask("Path to the Silksong folder (holds the .exe, .app or binary)",
-                           app.conf["game_path"])
+                               lambda i: (ui.white(str(i["game"])),
+                                          cfg.describe_install(i)), always=True)
+        else:
+            ui.note("Couldn't find Silksong in the usual places.")
+        while chosen is None:
+            ui.info("Drag the game's folder, its .app or its .exe into this window,")
+            ui.info("or type the path. Blank to cancel.")
+            typed = ui.ask("Silksong location", app.conf["game_path"])
             if not typed:
                 ui.fail("Setup cancelled - no game path.")
                 return
-            candidate = Path(typed.strip().strip('"').strip("'")).expanduser()
-            if not plat.holds_game(candidate):
-                ui.note("No Silksong executable in there. Saving anyway.")
-            chosen = {"game": candidate, "wrapper": cfg.wrapper_for(candidate),
-                      "kind": "manual", "build": plat.build_of(candidate)}
+            candidate = cfg.clean_typed_path(typed)
+            chosen = cfg.locate_game(candidate)
+            if chosen is None:
+                ui.fail("No Silksong in %s." % candidate)
+                ui.info("Looking for %s, %s, or the Linux binary." % (
+                    plat.MACOS_APP, plat.WINDOWS_EXE))
 
         app.conf["game_path"] = str(chosen["game"])
         app.conf["bepinex_path"] = ""
@@ -1417,7 +1766,7 @@ def cmd_setup(app, args):
         if not ensure_bepinex(app):
             typed = ui.ask("Path to an existing BepInEx folder (blank to skip)")
             if typed:
-                app.conf["bepinex_path"] = str(Path(typed.strip()).expanduser())
+                app.conf["bepinex_path"] = str(cfg.clean_typed_path(typed))
                 app.invalidate()
 
     # ---- adopt existing mods
@@ -1445,9 +1794,21 @@ def cmd_setup(app, args):
         if ui.confirm("Add a Nexus Mods API key now? (optional, enables update checks)", False):
             _set_nexus_key(app)
 
+    # ---- health
+    if app.conf.bepinex_installed:
+        problems = [c for c in doctor_mod.run(app.conf, app.mods(refresh=True))
+                    if c.status == doctor_mod.FAIL]
+        if problems:
+            print()
+            ui.note("%s to sort out before mods will load:"
+                    % ui.plural(len(problems), "thing"))
+            for check in problems:
+                print("      " + ui.bad(ui.OFF) + " " + check.title)
+            ui.info("Run /doctor to see the details and fix them.")
+
     print()
     ui.good("Setup done.")
-    ui.info("/add installs mods · /toggle turns them on and off · /launch plays.")
+    ui.info("/search finds mods · /toggle turns them on and off · /launch plays.")
     print()
 
 
@@ -1470,12 +1831,53 @@ def _describe_build(app, chosen):
         ui.note("%s build on %s - mods install fine, but you'll need a %s "
                 "machine to play." % (name, plat.HOST_LABEL, name))
 
+    if build == plat.MACOS and plat.HOST == plat.MACOS and plat.apple_silicon():
+        ui.info("Apple Silicon: /launch runs it under Rosetta so the loader can attach.")
+
     if cfg.is_shared_folder(chosen["game"]):
         # A bare .app dropped in /Applications means BepInEx would unpack
         # alongside every other program on the machine.
         ui.note("That folder holds more than the game, so BepInEx would be")
         ui.note("unpacked among your other apps. Move Silksong into a folder")
         ui.note("of its own first, then run /setup again.")
+
+
+def relocate(app):
+    """The configured game folder is gone: find where Silksong went.
+
+    Wrappers get moved between Downloads, Documents and Applications all the
+    time, and the old answer was a "No game configured" that made people
+    start over. Mods live inside the game folder, so they move with it.
+    """
+    if getattr(app, "relocated", False):
+        return False
+    app.relocated = True
+    old = app.conf["game_path"]
+    ui.note("Silksong isn't at its old location any more:")
+    ui.info("  " + old)
+    with ui.spinner("Looking for where it went..."):
+        installs = find_installs()
+    if not installs:
+        ui.info("Couldn't find it anywhere else. /setup to point Beastfly at it.")
+        return False
+    if len(installs) == 1:
+        found = installs[0]
+        ui.good("Found it at " + ui.white(str(found["game"])))
+        if not ui.confirm("Use this one?", True):
+            return False
+        chosen = found
+    else:
+        chosen = ui.choose("Found %d installs - use which?" % len(installs), installs,
+                           lambda i: (ui.white(str(i["game"])), cfg.describe_install(i)),
+                           always=True)
+        if chosen is None:
+            return False
+    app.conf["game_path"] = str(chosen["game"])
+    app.conf["wrapper_path"] = str(chosen["wrapper"]) if chosen.get("wrapper") else ""
+    app.conf["bepinex_path"] = ""
+    app.invalidate()
+    ui.good("Updated. Your mods came along with the game folder.")
+    return True
 
 
 def ensure_bepinex(app):
@@ -1502,13 +1904,12 @@ def ensure_bepinex(app):
 
     # It may just be somewhere unexpected: nested under Content/, kept by
     # another manager, or elsewhere in the Wine prefix.
-    ui.info("Looking for an existing BepInEx...")
-    candidates = find_bepinex(app.conf.game)
+    with ui.spinner("Looking for an existing BepInEx..."):
+        candidates = find_bepinex(app.conf.game)
     if candidates:
         ui.good("Found one already on disk.")
         chosen = ui.choose("Use which BepInEx?", candidates,
-                           lambda row: "%s %s" % (ui.white(ui.truncate(str(row[0]), 54)),
-                                                  ui.grey(row[1])))
+                           lambda row: (ui.white(str(row[0])), row[1]), always=True)
         if chosen is not None:
             app.conf["bepinex_path"] = str(chosen[0])
             app.invalidate()
@@ -1536,13 +1937,14 @@ def ensure_bepinex(app):
     return _install_bepinex(app)
 
 
-def _install_bepinex(app):
-    """Download the newest BepInEx pack and unpack it beside the game exe."""
+def _install_bepinex(app, quiet=False):
+    """Download the recommended BepInEx pack and unpack it beside the game."""
     # A stale custom path would scatter the plugin folders somewhere the loader
     # never looks, so a fresh install always targets <game>/BepInEx.
     app.conf["bepinex_path"] = ""
     try:
-        package = mods_mod.find_bepinex_package(app.conf)
+        with ui.spinner("Finding the current BepInEx pack..."):
+            package = mods_mod.find_bepinex_package(app.conf)
         if package is None:
             ui.fail("Couldn't find a BepInEx pack on Thunderstore. Install it manually.")
             return False
@@ -1550,50 +1952,73 @@ def _install_bepinex(app):
         version = thunderstore.latest(package)
         with tempfile.TemporaryDirectory(prefix="beastfly-bep-") as scratch:
             archive = Path(scratch) / "bepinex.zip"
-            thunderstore.download(package, archive, version,
-                                  on_progress=lambda d, t: ui.progress("BepInEx", d, t))
-            ui.progress_done()
+            try:
+                thunderstore.download(package, archive, version,
+                                      on_progress=lambda d, t: ui.progress("BepInEx", d, t))
+            finally:
+                ui.progress_done()
             written = mods_mod.install_bepinex(archive, app.conf)
     except (thunderstore.SourceError, mods_mod.InstallError) as error:
-        ui.progress_done()
         ui.fail(str(error))
         ui.info("Nothing was changed. Try again, or install BepInEx by hand.")
         return False
 
     app.invalidate()
-    ui.good("Installed %s %s (%s)." % (name, version.get("version_number", ""),
-                                       ui.plural(written, "file")))
+    number = version.get("version_number", "")
+    app.conf["bepinex_pack"] = "%s %s" % (name, number)
     if not app.conf.bepinex_installed:
         # The pack unpacked but not into the layout we expect - better to say
         # so than to report success and have mods silently not load.
         ui.note("Unpacked, but no core/BepInEx.dll turned up. Check /path.")
         return False
-    ui.good("BepInEx is in " + ui.grey(str(app.conf.bepinex)))
+    ui.good("Installed %s %s %s" % (ui.bold("BepInEx"), ui.grey(name + " " + number),
+                                    ui.grey("(%s)" % ui.plural(written, "file"))))
+    if quiet:
+        return True
     _loader_hook_hint(app)
-    ui.info("Launch the game once (/launch) so BepInEx can write its config.")
-    ui.info("Then /add to install mods. /logs shows what loaded.")
+    ui.info("Next: /search to find mods, then /launch.")
     return True
 
 
 def _loader_hook_hint(app):
-    """Explain how the loader gets in front of the game on this platform.
+    """Explain - and where possible fix - how the loader reaches the game here.
 
-    Windows needs nothing - the game loads winhttp.dll on its own. Everywhere
-    else a launcher script has to be run instead of the executable, and that is
-    exactly the step people miss before reporting that mods do nothing.
+    Windows needs nothing: the game loads winhttp.dll on its own. Under Wine
+    that DLL has to be marked native; on macOS and Linux a launcher script has
+    to start the game, and on Apple Silicon it has to run under Rosetta. Each
+    of those is a step people miss before reporting that mods do nothing.
     """
     build = plat.build_of(app.conf.game)
     if build == plat.WINDOWS and plat.HOST != plat.WINDOWS:
+        drive_c = plat.prefix_of(app.conf.game)
+        if drive_c is not None and plat.is_file(drive_c.parent / "user.reg") \
+                and plat.winhttp_override(drive_c) != "native":
+            if not plat.game_is_running() and ui.confirm(
+                    "Tell Wine to load BepInEx's winhttp.dll in this prefix? "
+                    "(needed for mods)", True):
+                plat.set_winhttp_override(drive_c)
+                ui.good("Set winhttp to native,builtin in the prefix.")
+                return
+        if game_mod.from_steam(app.conf.game):
+            _steam_hint(app)
+            return
         ui.info("Under Wine, set " + ui.white("winhttp") + " to 'native, builtin' in winecfg")
-        ui.info("→ Libraries, or the loader never runs.")
+        ui.info("→ Libraries, or the loader never runs. /launch does this for you.")
         return
     if build in (plat.MACOS, plat.LINUX):
         fixed = mods_mod.make_loader_runnable(app.conf)
         if fixed:
-            ui.good("Made run_bepinex.sh executable - /launch uses it to load mods.")
+            ui.good("run_bepinex.sh is ready - /launch uses it to load mods.")
         else:
             ui.note("No run_bepinex.sh in the game folder; this pack may be "
                     "Windows-only.")
+        if build == plat.MACOS and plat.HOST == plat.MACOS:
+            plan = game_mod.mac_plan(app.conf)
+            if plan["problem"]:
+                ui.note(plan["problem"])
+            elif plan["arch"]:
+                ui.info("Apple Silicon: /launch starts the game under Rosetta, which the")
+                ui.info("loader needs. Launching from Steam needs the options below.")
         _steam_hint(app)
 
 
@@ -1651,16 +2076,96 @@ def _settings_items(app):
     return items
 
 
-def cmd_settings(app, args):
-    items = _settings_items(app)
+SETTING_HELP = {
+    "auto_install_deps": "Fetch a mod's dependencies from Thunderstore when installing it.",
+    "auto_enable_new": "Switch newly installed mods on straight away.",
+    "confirm_remove": "Ask before deleting a mod's files.",
+    "check_updates": "Look for updates in the cached index at startup.",
+    "auto_update": "Install Thunderstore updates from /updates without asking.",
+    "remember_profile": "Save /toggle changes into the active profile automatically.",
+    "launch_via_wrapper": "Open the Porting Kit / Wine wrapper app instead of running the game.",
+    "launch_via_steam": "Hand the game to Steam on /launch (Steam won't load mods by itself).",
+    "confirm_launch": "List the enabled mods and ask before /launch.",
+    "backup_saves_on_launch": "Zip your saves into ~/.beastfly/backups before every launch.",
+    "show_deps": "Show the dependency tree in /info.",
+    "show_update_notifications": "Mention available updates at startup.",
+    "game_path": "The folder holding the game's .exe, .app or binary.",
+    "bepinex_path": "Only needed if BepInEx isn't next to the game.",
+    "downloads_path": "Where /add looks for downloaded mods.",
+    "thunderstore_community": "The Thunderstore community to install from.",
+    "nexus_api_key": "Personal API key, for Nexus update checks.",
+}
 
+
+def cmd_settings(app, args):
     # Non-interactive form: /settings auto_update on
     if args:
         return _settings_direct(app, args)
+    if not picker.available():
+        return _settings_numbered(app)
 
+    position = None
+    while True:
+        rows = []
+        for title, entries in TOGGLES:
+            rows.append(picker.Row.section(title))
+            for key, label in entries:
+                rows.append(picker.Row(label, ui.ok("on") if app.conf[key] else ui.grey("off"),
+                                       checked=bool(app.conf[key]), payload=("toggle", key),
+                                       detail=SETTING_HELP.get(key, "")))
+        rows.append(picker.Row.section("PATHS"))
+        for key, label in PATH_ITEMS:
+            shown = app.conf[key] or (str(app.conf.bepinex) if key == "bepinex_path"
+                                      and app.conf.bepinex else "")
+            rows.append(picker.Row(label, shown or ui.bad("not set"), payload=("path", key),
+                                   detail=SETTING_HELP.get(key, "")))
+        rows.append(picker.Row.section("INTEGRATIONS"))
+        for key, label in INTEGRATION_ITEMS:
+            if key == "nexus_api_key":
+                shown = (ui.ok("set") + ui.grey(" · " + nexus.key_source(app.conf))
+                         if nexus.configured(app.conf) else ui.grey("not set"))
+            else:
+                shown = app.conf[key] or ui.grey("not set")
+            rows.append(picker.Row(label, shown, payload=("text", key),
+                                   detail=SETTING_HELP.get(key, "")))
+        rows.append(picker.Row.section("OTHER"))
+        rows.append(picker.Row("Reset settings", ui.grey("paths and keys are kept"),
+                               payload=("reset", "")))
+
+        header = ui.bold(ui.white("Settings")) + ui.grey("  ·  " + str(cfg.CONFIG_FILE))
+        result = picker.manage(header, rows, {}, footer=(
+            "↑↓ move   enter/space change   / filter   q done"), start=position,
+            boxes=False)
+        if result is None:
+            return
+        row = result[-1]
+        position = picker.index_of(rows, row)
+        kind, key = row.payload
+        if kind == "toggle":
+            app.conf.toggle(key)
+        elif kind == "path":
+            _edit_path(app, key, row.label)
+        elif kind == "text":
+            if key == "nexus_api_key":
+                _set_nexus_key(app)
+            else:
+                typed = ui.ask("New value for " + row.label, app.conf[key])
+                if typed:
+                    app.conf[key] = typed
+                    thunderstore._memory = None
+                    ui.good("%s set to %s." % (row.label, typed))
+        elif kind == "reset":
+            if ui.confirm("Reset all settings to defaults? (paths and keys are kept)", False):
+                app.conf.reset()
+                ui.good("Settings reset.")
+
+
+def _settings_numbered(app):
+    """The settings menu for terminals without raw key input."""
+    items = _settings_items(app)
     while True:
         print()
-        print(ui.header("Beastfly Settings", "─"))
+        print(ui.header("Settings"))
         number = 0
         for title, entries in TOGGLES:
             print()
@@ -1703,9 +2208,7 @@ def cmd_settings(app, args):
         except (EOFError, KeyboardInterrupt):
             print()
             return
-        if not raw:
-            return
-        if raw.lower() in ("q", "back", "exit"):
+        if not raw or raw.lower() in ("q", "back", "exit"):
             return
         if not raw.isdigit() or not (1 <= int(raw) <= len(items)):
             ui.fail("Pick a number from 1 to %d." % len(items))
@@ -1764,7 +2267,11 @@ def _edit_path(app, key, label):
         app.conf[key] = ""
         ui.good("%s cleared." % label)
         return
-    path = Path(typed.strip().strip('"').strip("'")).expanduser()
+    path = cfg.clean_typed_path(typed)
+    if key == "game_path":
+        located = cfg.locate_game(path)
+        if located is not None:
+            path = located["game"]
     if not path.exists():
         ui.note("That path doesn't exist yet.")
         if not ui.confirm("Save it anyway?", False):
@@ -1812,6 +2319,85 @@ def _set_nexus_key(app):
         ui.fail(str(error))
 
 
+# ================================================================== DOCTOR
+
+_MARKS = {doctor_mod.OK: lambda: ui.ok(ui.ON), doctor_mod.WARN: lambda: ui.warn("!"),
+          doctor_mod.FAIL: lambda: ui.bad(ui.OFF), doctor_mod.INFO: lambda: ui.grey("i")}
+
+
+def cmd_doctor(app, args):
+    """Check every step between an installed game and loaded mods."""
+    print()
+    print(ui.header("Doctor"))
+    print()
+    installed = app.mods(refresh=True) if app.conf.configured else []
+    with ui.spinner("Checking your setup..."):
+        report = (deps_mod.audit(installed, app.conf, only_enabled=True)
+                  if app.conf.bepinex_installed else None)
+        checks = doctor_mod.run(app.conf, installed, report)
+
+    fixable = []
+    for check in checks:
+        print("  " + _MARKS[check.status]() + " " + (
+            ui.white(check.title) if check.status == doctor_mod.OK
+            else ui.bold(ui.white(check.title))))
+        for line in check.detail:
+            print("      " + ui.grey(line))
+        if check.fix is not None:
+            fixable.append(check)
+
+    print()
+    failures = sum(1 for c in checks if c.status == doctor_mod.FAIL)
+    warnings = sum(1 for c in checks if c.status == doctor_mod.WARN)
+    if not failures and not warnings:
+        ui.good("Everything checks out.")
+        print()
+        return
+    ui.info("%s, %s." % (ui.plural(failures, "problem"), ui.plural(warnings, "warning")))
+    for check in fixable:
+        print()
+        if ui.confirm("%s?" % check.fix_label, True):
+            try:
+                ui.good(check.fix())
+            except OSError as error:
+                ui.fail(str(error))
+    if report:
+        print()
+        ui.info("/missing sorts out the dependencies.")
+    print()
+
+
+def cmd_open(app, args):
+    """Open a Beastfly-relevant folder in Finder / Explorer / the file manager."""
+    targets = {
+        "game": app.conf.game,
+        "mods": app.conf.plugins,
+        "plugins": app.conf.plugins,
+        "bepinex": app.conf.bepinex,
+        "config": app.conf.bepinex / "config" if app.conf.bepinex else None,
+        "saves": saves_mod.find_save_dir(app.conf),
+        "backups": cfg.BACKUP_DIR,
+        "downloads": app.conf.downloads,
+        "beastfly": cfg.STATE_DIR,
+    }
+    which = (args[0].lower() if args else "mods")
+    if which not in targets:
+        return usage("/open [%s]" % "|".join(k for k in targets if k != "plugins"))
+    folder = targets[which]
+    if folder is None or not Path(folder).exists():
+        ui.fail("No %s folder yet." % which)
+        return
+    command = plat.opener()
+    if command is None:
+        ui.info(str(folder))
+        return
+    try:
+        plat.spawn(command + [str(folder)])
+        ui.good("Opened " + ui.grey(str(folder)))
+    except OSError:
+        ui.info(str(folder))
+
+
 # =================================================================== OTHER
 
 def cmd_help(app, args):
@@ -1846,11 +2432,14 @@ def cmd_help(app, args):
                 print("  " + ui.pad(ui.accent(sub_invocation), 28) + ui.grey(sub_text))
     print()
     print(ui.section("  EXAMPLES"))
-    for line in ["/toggle              turn mods on and off",
+    for line in ["/search              browse Thunderstore and install",
+                 "/search map          search, then space to mark, enter to install",
+                 "/toggle              turn mods on and off",
                  "/add all             install everything in Downloads",
-                 "/profiles            switch profile",
-                 "/launch              start the game"]:
+                 "/doctor              work out why mods aren't loading"]:
         print("  " + ui.grey(line))
+    print()
+    ui.info("In any list: / filters, space marks, enter confirms, q backs out.")
     print()
 
 
@@ -1899,17 +2488,6 @@ def _human_size(path):
     return "%.1f TB" % size
 
 
-def _ago(seconds):
-    seconds = int(seconds)
-    if seconds < 60:
-        return "%ds ago" % seconds
-    if seconds < 3600:
-        return "%dm ago" % (seconds // 60)
-    if seconds < 86400:
-        return "%dh ago" % (seconds // 3600)
-    return "%dd ago" % (seconds // 86400)
-
-
 # Extra lines rendered under a command in /help.
 SUBCOMMANDS = {
     "profiles": (
@@ -1919,15 +2497,21 @@ SUBCOMMANDS = {
 
 # name -> (handler, args, description, group, [extra help lines])
 COMMANDS = {
+    "search":   (cmd_search, "", "Browse and install from Thunderstore", "MODS",
+                 ["/search          the most downloaded mods",
+                  "/search <words>  search by name, author or description",
+                  "Space marks mods, enter installs them with their dependencies."]),
     "toggle":   (cmd_toggle, "", "Turn mods on and off", "MODS",
                  ["Arrow keys and space, or /toggle <mod> to flip one."]),
-    "add":      (cmd_add, "", "Install mods", "MODS",
+    "add":      (cmd_add, "", "Install from Downloads or by name", "MODS",
                  ["/add            pick from Downloads in a list",
                   "/add all        install everything in Downloads",
-                  "/add <name>     from Downloads or Thunderstore"]),
+                  "/add <name>     from Downloads or Thunderstore",
+                  "/add <path>     a zip, dll or folder dragged into the terminal"]),
     "remove":   (cmd_remove, "<mod>", "Uninstall a mod", "MODS"),
     "info":     (cmd_info, "<mod>", "Mod details and dependency tree", "MODS"),
-    "updates":  (cmd_updates, "", "Check for updates and install them", "MODS"),
+    "updates":  (cmd_updates, "", "Check for updates and install them", "MODS",
+                 ["/updates --refresh   re-download the Thunderstore index first"]),
     "missing":  (cmd_missing, "", "Find and fix unmet dependencies", "MODS"),
 
     "profiles": (cmd_profiles, "", "Switch, create, rename, delete profiles",
@@ -1935,18 +2519,25 @@ COMMANDS = {
                  ["Arrow keys; n new, r rename, s save, d delete.",
                   "/profiles <name> switches straight to one."]),
 
-    "launch":   (cmd_launch, "", "Launch Silksong", "GAME"),
+    "launch":   (cmd_launch, "", "Launch Silksong with mods", "GAME"),
+    "doctor":   (cmd_doctor, "", "Find out why mods aren't loading", "GAME",
+                 ["Checks the loader, Wine, Rosetta, signatures, the last",
+                  "run's log and dependencies, and offers to fix what it can."]),
     "backup":   (cmd_backup, "", "Snapshot your save files", "GAME",
                  ["/backup           choose which slots to back up",
                   "/backup all       the whole save folder",
                   "/backup list      show what you have",
                   "/backup restore   put one back (experimental)"]),
     "logs":     (cmd_logs, "", "Show the BepInEx log", "GAME",
-                 ["/logs 100      last 100 lines",
-                  "/logs --errors errors and warnings only"]),
-    "setup":    (cmd_setup, "", "Configure paths, BepInEx and API keys", "GAME"),
+                 ["/logs 100        last 100 lines",
+                  "/logs --errors   errors and warnings only",
+                  "/logs summary    which plugins loaded last run",
+                  "/logs player     Unity's own Player.log"]),
+    "setup":    (cmd_setup, "", "Find the game, install BepInEx", "GAME"),
 
-    "settings": (cmd_settings, "", "Open settings", "OTHER"),
+    "settings": (cmd_settings, "", "Everything toggleable", "OTHER"),
+    "open":     (cmd_open, "", "Open the mods, saves or game folder", "OTHER",
+                 ["/open [mods|game|saves|config|backups|downloads|beastfly]"]),
     "help":     (cmd_help, "", "Show this help", "OTHER"),
     "clear":    (cmd_clear, "", "Clear the terminal", "OTHER"),
     "exit":     (cmd_exit, "", "Exit Beastfly", "OTHER"),
@@ -1960,7 +2551,6 @@ HIDDEN = {
                  ["--enabled / --disabled to filter"]),
     "enable":   (cmd_enable, "<mod>", "Enable a mod by name", "MODS"),
     "disable":  (cmd_disable, "<mod>", "Disable a mod by name", "MODS"),
-    "search":   (cmd_search, "<query>", "Search Thunderstore", "MODS"),
     "path":     (cmd_path, "", "Show configured paths", "GAME"),
 }
 COMMANDS.update(HIDDEN)
@@ -1968,9 +2558,12 @@ COMMANDS.update(HIDDEN)
 ALIASES = {
     "list": "ls", "quit": "exit", "q": "exit", "install": "add",
     "uninstall": "remove", "rm": "remove", "find": "search", "?": "help",
-    "fix": "missing", "doctor": "missing", "mods": "toggle", "m": "toggle",
+    "fix": "missing", "deps-check": "missing", "mods": "toggle", "m": "toggle",
     "t": "toggle", "switch": "profiles", "sw": "profiles",
     "profile": "profiles", "deps": "info", "update": "updates",
+    "browse": "search", "s": "search", "check": "doctor", "paths": "path",
+    "upgrade": "updates", "play": "launch", "run": "launch", "log": "logs",
+    "config": "settings",
 }
 for alias, target in ALIASES.items():
     COMMANDS[alias] = COMMANDS[target]
@@ -2094,6 +2687,16 @@ def arg_provider(app):
         canonical = ALIASES.get(command.lower(), command.lower())
         if canonical == "add":
             return download_rows(command, partial)
+        if canonical == "open":
+            return [prompt_mod.Entry(name, "folder", insert="/%s %s" % (command, name))
+                    for name in ("mods", "game", "saves", "config", "backups",
+                                 "downloads", "beastfly") if name.startswith(partial.strip())]
+        if canonical == "logs":
+            return [prompt_mod.Entry(name, text, insert="/%s %s" % (command, name))
+                    for name, text in (("summary", "which plugins loaded"),
+                                       ("--errors", "errors and warnings only"),
+                                       ("player", "Unity's Player.log"), ("100", "last 100 lines"))
+                    if name.startswith(partial.strip())]
         if canonical == "profiles":
             return profile_rows(command, partial)
         if canonical == "toggle" or "<mod>" in entry[1]:
@@ -2137,7 +2740,10 @@ def main(argv=None):
         print("  " + ui.grey("Kit, Whisky, CrossOver, Wine or Proton."))
         print()
         print(ui.field("Python", "%d.%d.%d" % sys.version_info[:3], 10))
-        print(ui.field("Host", plat.HOST_LABEL, 10))
+        host = plat.HOST_LABEL
+        if plat.HOST == plat.MACOS:
+            host += " · Apple Silicon" if plat.apple_silicon() else " · Intel"
+        print(ui.field("Host", host, 10))
         print(ui.field("State", str(cfg.STATE_DIR), 10))
         print(ui.field("Game", app.conf["game_path"] or "not configured", 10))
         print()
@@ -2151,14 +2757,20 @@ def main(argv=None):
         app.dispatch(" ".join(argv))
         return 0
 
+    if not app.conf.configured and app.conf["game_path"] and sys.stdin.isatty():
+        print()
+        print(ui.title())
+        print()
+        relocate(app)
+        app.repl()
+        return 0
+
     if not app.conf.configured:
         print()
         print(ui.title())
         print()
-        ui.note("No Silksong install configured yet.")
-        installs = find_installs()
-        if installs and ui.confirm("Found %s. Run setup now?"
-                                   % ui.plural(len(installs), "install"), True):
+        ui.note("No Silksong install configured yet - let's find it.")
+        if sys.stdin.isatty():
             cmd_setup(app, [])
         app.repl()
         return 0

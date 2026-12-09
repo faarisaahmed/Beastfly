@@ -12,6 +12,14 @@ CrossOver, Wine or Proton**.
 It started with the case the GUI managers don't cover — the Windows build on a
 Mac, where they can't see your install — and now covers the rest of them too.
 
+- **Browse and install from Thunderstore** in an arrow-key list, with the whole
+  dependency tree fetched for you.
+- **`/doctor` works out why mods aren't loading** — Wine's winhttp override,
+  Rosetta on Apple Silicon, quarantined or unsigned loader files, plugins that
+  failed in the last run — and fixes what it can.
+- **Profiles, updates, save backups**, and a slash menu that never makes you
+  type a mod's folder name.
+
 Pure Python 3, standard library only. No pip, no build step.
 
 ## Install
@@ -49,7 +57,11 @@ cd beastfly-*
 ./install.sh
 ```
 
-**3. Run it:**
+`install.sh` puts a `beastfly` launcher in `~/.local/bin` and, if that folder
+isn't on your `PATH` (it never is on a fresh Mac), adds one line to your shell
+profile. Set `BEASTFLY_NO_MODIFY_PATH=1` to skip that.
+
+**3. Open a new Terminal window and run it:**
 
 ```sh
 beastfly
@@ -100,16 +112,23 @@ beastfly
 
 The first run finds your Silksong install, then offers to install **BepInEx** —
 the loader that actually runs mods, without which nothing loads. Press `y` and
-it downloads the current version and puts it beside the game executable for
-you. Any mods you already have are adopted as they are.
+it downloads the current Silksong pack and puts it beside the game for you.
+Any mods you already have are adopted as they are.
 
-That's it. From there: `/add` installs mods, `/toggle` turns them on and off,
-`/launch` starts the game.
+If it can't find the game, drag the game's folder, its `.app`, its `.exe` or
+your Wineskin/Porting Kit wrapper into the Terminal window — any of those
+works. If you later move the game (say from Downloads to Documents), Beastfly
+notices and finds it again.
+
+That's it. From there: `/search` finds and installs mods, `/toggle` turns them
+on and off, `/launch` starts the game, and `/doctor` explains anything that
+isn't working.
 
 ### If something goes wrong
 
-**`beastfly: command not found`** — `install.sh` put the launcher in
-`~/.local/bin`, which isn't on your `PATH`. Add it and reopen Terminal:
+**`beastfly: command not found`** — open a new Terminal window; the `PATH`
+change only applies to new ones. If it still isn't found, `install.sh` couldn't
+tell which shell you use. Add the line yourself:
 
 ```sh
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
@@ -123,22 +142,34 @@ location:
 cd /wherever/beastfly/lives && ./install.sh
 ```
 
-**Mods are installed and enabled, but the game plays vanilla.** This one fails
-silently, so check `/logs` first. A log with your mods listed in it means they
+**Mods are installed and enabled, but the game plays vanilla.** Run
+**`/doctor`**. It checks every link between the game and your mods for the
+platform you're on, reads the last run's log, and offers to fix what it can.
+The rest of this section is what it's checking, if you'd rather know.
+
+This one fails silently, so check `/logs` first. A log with your mods listed in it means they
 loaded and the mod itself is the problem. `No BepInEx log yet` after actually
 playing means BepInEx never ran, and why depends on how you play:
 
-- **Windows build under Wine** (Porting Kit, Whisky, CrossOver, Proton) — the
-  loader needs `winhttp` treated as a native library, which not every wrapper
-  does by default. Open the wrapper's Wine configuration (`winecfg` →
-  *Libraries*), add `winhttp`, and set it to *native, builtin*. Launching the
-  game outside the wrapper won't load mods either — leave *Launch through
-  Wine wrapper* on in `/settings`.
+- **Windows build under Wine** (Wineskin, Porting Kit, Whisky, CrossOver,
+  Proton) — the loader needs `winhttp` treated as a native library, which not
+  every wrapper does by default. `/doctor` checks the prefix's registry and
+  sets it for you; by hand it's `winecfg` → *Libraries* → add `winhttp`, set
+  it to *native, builtin*. Under Proton, use the launch options `/path`
+  prints instead.
 - **Native macOS or Linux build** — the loader has to be started *in front of*
   the game, by `run_bepinex.sh` rather than the executable. `/launch` does that
   for you. Starting the game from Steam or your desktop does not, unless you
   paste the launch options `/path` prints into Steam → *Properties* →
   *Launch Options*.
+- **Native macOS build on Apple Silicon (M1 and later)** — the Silksong pack's
+  `libdoorstop.dylib` is Intel-only, and a library can only be injected into a
+  process of the same architecture. Run natively, the game boots vanilla.
+  `/launch` starts it under Rosetta (`arch -x86_64`) so the loader attaches,
+  and the Steam launch options `/path` prints include the same prefix. If
+  Rosetta isn't installed, `/doctor` tells you the one command to install it.
+  It also catches a quarantined loader (unpacked from a browser download) and
+  a game signature that blocks injected libraries.
 - **Native Windows build** — nothing extra is needed; if there's still no log,
   check that `winhttp.dll` and `doorstop_config.ini` sit next to the exe, which
   `/path` will tell you.
@@ -154,10 +185,10 @@ Run `beastfly` with no arguments for the interactive prompt. Four commands
 cover almost everything, and none of them need you to type a mod name:
 
 ```
+beastfly> /search      browse Thunderstore, install with space + enter
 beastfly> /toggle      turn mods on and off in a list
-beastfly> /profiles    switch, create, rename, delete profiles
-beastfly> /add         pick what to install from Downloads
-beastfly> /launch      start the game
+beastfly> /launch      start the game with mods
+beastfly> /doctor      find out why mods aren't loading
 ```
 
 Every command also works as a one-shot, which is handy for aliases:
@@ -208,9 +239,13 @@ punctuation, and fall back to initials:
 | `sdh` | ShowDamage HealthBar |
 | `skip`, `skipintro` | Silksong skip intro |
 | `toggle hud` | ToggleHUD |
-| `qol` | all three mods in the `QoL/` group |
+| `qol` | the mod called QoL, or — if none is — everything in the `QoL/` group |
 
 When more than one mod matches you get a numbered picker rather than a guess.
+
+Every list — mods, search results, profiles, settings — filters as you type
+after pressing `/`, shows the highlighted row's description underneath, and
+scrolls when it's taller than the window.
 
 Up/Down with the menu closed walks back through command history. The usual
 editing keys work too: Left/Right, Home/End, Ctrl-A/E/U/K/W, Ctrl-L to clear.
@@ -223,6 +258,20 @@ The menu needs an interactive terminal. Piping commands in
 (`echo /ls | beastfly`) falls back to plain line reading.
 
 ## The lists
+
+`/search` is Thunderstore in a list: the most downloaded mods with no query,
+or matches for `/search <words>` across names, authors and descriptions.
+Installed mods are marked `✓`, ones with an update `↑`. Space marks, enter
+installs everything marked along with whatever it depends on:
+
+```
+Thunderstore  · qol  ·  ✓ installed  ↑ update
+
+ ❯ [✓] QoL ↑                      6.1.1  48k ↓
+   [ ] SilksongFocusQoL           1.0.2  3.1k ↓
+
+  Quality of life mod  ·  by Vitaxses  ·  needs ModMenu, FsmUtil
+```
 
 `/toggle` opens a checklist of everything installed. Arrow keys move, space
 toggles, enter saves:
@@ -269,36 +318,41 @@ whatever needed it there.
 
 ## Commands
 
-Thirteen commands, because the lists do the work:
+Sixteen commands, because the lists do the work:
 
 | | |
 | --- | --- |
+| `/search` | Browse Thunderstore and install from the list |
 | `/toggle` | Turn mods on and off. `/toggle <mod>` flips one. |
-| `/add` | Install mods. `/add all` takes everything in Downloads. |
+| `/add` | Install from Downloads, by name, or a dragged-in file. `/add all` takes everything in Downloads. |
 | `/remove <mod>` | Uninstall a mod |
 | `/info <mod>` | Details and dependency tree |
 | `/updates` | Check for updates and install them |
 | `/missing` | Find and fix unmet dependencies |
 | `/profiles` | Switch, create, rename, delete profiles |
-| `/launch` | Launch Silksong |
+| `/launch` | Launch Silksong with mods |
+| `/doctor` | Find out why mods aren't loading, and fix it |
 | `/backup` | Snapshot your saves. `list`, `restore` |
-| `/logs` | Show the BepInEx log |
-| `/setup` | Configure paths, BepInEx and API keys |
+| `/logs` | The BepInEx log. `summary`, `--errors`, `player` |
+| `/setup` | Find the game, install BepInEx |
 | `/settings` | Everything toggleable |
+| `/open` | Open the mods, game, saves or config folder |
 | `/help` | `/help <command>` for detail |
 | `/clear`, `/exit` | |
 
 A few older names still work but are kept out of `/help` to stop it sprawling:
-`/ls`, `/enable <mod>`, `/disable <mod>`, `/search <query>`, `/path`. These
+`/ls`, `/enable <mod>`, `/disable <mod>`, `/path`. These
 matter for scripting — `/enable` and `/disable` set an absolute state, whereas
 `/toggle` flips whatever is there, and a script wants the former. `/deps` maps
-to `/info`, `/update` to `/updates`, `/switch` to `/profiles`.
+to `/info`, `/update` to `/updates`, `/switch` to `/profiles`, `/fix` to
+`/missing`.
 
 ## Dependencies
 
 Thunderstore mods declare their dependencies, and Beastfly acts on them.
 
-**On install**, anything missing is fetched automatically (turn that off with
+**On install**, the whole dependency tree is resolved first — dependencies of
+dependencies included — and installed in order (turn that off with
 *Auto-install dependencies*). Anything Beastfly can't fetch — not published on
 Thunderstore — is reported with links instead of failing quietly:
 
@@ -326,15 +380,26 @@ beastfly> /missing
   Install 1 dependency from Thunderstore? [Y/n]
 ```
 
-`/deps <mod>` does the same for one mod as a tree. `/enable` warns if the mod
-you just switched on is missing something, and `/launch` warns before starting
-the game. Aliases: `/fix`, `/doctor`.
+It also catches the two quieter failures: a dependency that's installed but
+switched off (so the mod needing it won't load either — `/missing` offers to
+switch it back on), and one that's older than the version asked for.
+
+`/info <mod>` shows the same for one mod as a tree. `/toggle` and `/enable`
+warn if a mod you just switched on is missing something, and `/launch` warns
+before starting the game. Alias: `/fix`.
 
 ## Update sources
 
 **Thunderstore** is fully supported: search, install, dependency resolution
 and updates. The whole Silksong community index is one request, cached for six
-hours in `~/.beastfly/cache/`.
+hours in `~/.beastfly/cache/` (`/updates --refresh` fetches it now).
+
+Updates compare versions as numbers, so `1.10.0` is newer than `1.9.9` and a
+downgrade is never offered. The new version is downloaded and unpacked before
+the old one is touched — a failed download leaves the working copy in place —
+and the old files are removed rather than left beside the new ones. A mod you
+had switched off stays off. If Beastfly installed BepInEx, `/updates` checks
+the loader pack too.
 
 **Nexus Mods is version-check only, by design.** Nexus gates file downloads
 behind Premium plus an `nxm://` handshake, so Beastfly will not pretend to
@@ -355,8 +420,7 @@ if you haven't already, and copy that single long string.
 Then either paste it into Beastfly:
 
 ```
-beastfly> /settings
-  > 17                     # Nexus Mods API key
+beastfly> /settings        # then pick "Nexus Mods API key" and press enter
 ```
 
 or, if you'd rather not have it on disk, set it in your environment:
@@ -392,7 +456,8 @@ you what it found, rather than making you type a path. It knows about:
 | **GOG** | `C:\GOG Games`, GOG Galaxy's own folder, `~/GOG Games` on Linux |
 | **Xbox / Game Pass** | `XboxGames\…\Content`, which nests the real files a level deeper |
 | **Epic** | `Program Files\Epic Games` |
-| **macOS wrappers** | Porting Kit and Wineskin `.app` bundles, CrossOver bottles, Whisky bottles |
+| **macOS wrappers** | Wineskin and Porting Kit `.app` bundles in Applications, Documents, Downloads, Desktop or Games (and one folder down), CrossOver bottles, Whisky bottles |
+| **Anywhere else on a Mac** | whatever Spotlight knows about — an external drive, an unusual folder |
 | **Linux prefixes** | Proton (`steamapps/compatdata`), Lutris, Heroic, Bottles, and a bare `~/.wine` |
 
 It also works out *which build* it found — Windows, macOS or Linux — because
@@ -498,8 +563,9 @@ found during `/setup`:
 | --- | --- |
 | Windows build, on Windows | Runs the exe. Windows loads `winhttp.dll` itself, so mods come along. |
 | Windows build, in a macOS wrapper | Opens the `.app`, exactly like double-clicking it. Doorstop is wired up inside. |
-| Windows build, on Linux | Runs it under `wine` with `WINEPREFIX` pointed at the prefix it lives in. |
+| Windows build, on Linux | Runs it under `wine` with `WINEPREFIX` pointed at the prefix it lives in and `WINEDLLOVERRIDES=winhttp=n,b`, so Wine loads BepInEx's hook. |
 | macOS or Linux build | Runs `run_bepinex.sh`, which is the **only** way mods load on those builds. |
+| macOS build, Apple Silicon | Runs `run_bepinex.sh` under Rosetta, because the loader is Intel-only. |
 | Steam copy | Hands it to Steam, if you turn on *Launch through Steam*. |
 
 That fourth row is the one that catches people out. The native macOS and Linux
@@ -528,8 +594,8 @@ with `/deps` when a mod silently fails to load.
 | | Finds the install | Manages mods | Launches |
 | --- | --- | --- | --- |
 | **Windows** — Steam, GOG, Xbox, Epic | yes | yes | yes |
-| **macOS** — native build, Steam or GOG | yes | yes | yes, via `run_bepinex.sh` |
-| **macOS** — Windows build in Porting Kit, Whisky, CrossOver | yes | yes | yes, opens the wrapper |
+| **macOS** — native build, Steam or GOG, Intel or Apple Silicon | yes | yes | yes, via `run_bepinex.sh` (under Rosetta on Apple Silicon) |
+| **macOS** — Windows build in Wineskin, Porting Kit, Whisky, CrossOver | yes | yes | yes, opens the wrapper |
 | **Linux** — native build, Steam or GOG | yes | yes | yes, via `run_bepinex.sh` |
 | **Linux** — Windows build under Proton, Lutris, Heroic, Bottles | yes | yes | via `wine` or Steam |
 
@@ -552,6 +618,7 @@ Python 3.8+, standard library only.
 
 ```sh
 python3 tests/platforms.py     # discovery, saves and launching, for every platform
+python3 tests/core.py          # installs, versions, dependencies, logs, Wine, paths
 tests/smoke.sh                 # every command against a throwaway fake install
 tests/smoke.sh "/path/to/Hollow Knight Silksong"   # or against a real BepInEx tree
 tests/no-secrets.sh            # refuse to commit credentials or state files
@@ -580,10 +647,10 @@ it or a save backup ever gets tracked.
 
 ### Releasing
 
-Bump `VERSION` in `beastfly/ui.py`, then tag:
+Bump `VERSION` in `beastfly/ui.py`, add a `CHANGELOG.md` entry, then tag:
 
 ```sh
-git tag v0.1.1 && git push origin v0.1.1
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 The release workflow checks the tag matches `VERSION`, runs both test scripts,
@@ -598,8 +665,9 @@ beastfly/
   config.py     settings + install discovery
   mods.py       scan / install / enable / remove, BepInEx bootstrap
   profiles.py   snapshots and drift
-  deps.py       dependency resolution and the /deps tree
-  game.py       launching and log reading
+  deps.py       dependency resolution and the /info tree
+  doctor.py     the /doctor checks and their fixes
+  game.py       launching, Rosetta, and log reading
   saves.py      save-folder snapshots
   picker.py     the arrow-key list widgets
   prompt.py     the input line and slash menu

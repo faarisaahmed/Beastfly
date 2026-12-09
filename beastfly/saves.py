@@ -86,11 +86,15 @@ def slots(conf):
             other.append(relative)
             continue
         # "user.dat" and "user0_1.0.x.dat" are the same slot - identical bytes,
-        # one just carries the version stamp. Treat a missing digit as 0.
-        groups.setdefault(match.group(1) or "0", []).append(relative)
+        # one just carries the version stamp. Treat a missing digit as 0. Saves
+        # can also sit in a per-account subfolder (a Steam id), and slot 1 of
+        # one account is not slot 1 of another.
+        folder = relative.parent.as_posix()
+        groups.setdefault((folder, match.group(1) or "0"), []).append(relative)
 
+    accounts = {folder for folder, _ in groups}
     result = []
-    for key, files in groups.items():
+    for (folder, key), files in groups.items():
         primary = next((f for f in files if _PRIMARY.match(f.name)), files[0])
         size = 0
         newest = 0.0
@@ -101,7 +105,10 @@ def slots(conf):
                 continue
             size += stat.st_size
             newest = max(newest, stat.st_mtime)
-        result.append({"label": primary.name, "key": key, "files": files,
+        label = primary.name
+        if len(accounts) > 1 and folder not in (".", ""):
+            label = "%s  (%s)" % (primary.name, folder)
+        result.append({"label": label, "key": key, "files": files,
                        "size": size, "mtime": newest})
     # Newest first: the slot you're actually playing floats to the top.
     result.sort(key=lambda slot: -slot["mtime"])
@@ -170,12 +177,17 @@ def contents(snapshot):
         if not match:
             other.append(name)
             continue
-        groups.setdefault(match.group(1) or "0", []).append(name)
+        folder = name.rsplit("/", 1)[0] if "/" in name else ""
+        groups.setdefault((folder, match.group(1) or "0"), []).append(name)
+    accounts = {folder for folder, _ in groups}
     result = []
-    for key, files in groups.items():
+    for (folder, key), files in groups.items():
         primary = next((f for f in files
                         if _PRIMARY.match(f.rsplit("/", 1)[-1])), files[0])
-        result.append({"label": primary.rsplit("/", 1)[-1], "key": key,
+        label = primary.rsplit("/", 1)[-1]
+        if len(accounts) > 1 and folder:
+            label = "%s  (%s)" % (label, folder)
+        result.append({"label": label, "key": key,
                        "files": files, "size": 0, "mtime": 0.0})
     result.sort(key=lambda slot: slot["label"])
     return result, other

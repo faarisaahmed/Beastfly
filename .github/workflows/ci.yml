@@ -29,6 +29,8 @@ jobs:
         run: python -m compileall -q beastfly
       - name: Check discovery and launching on every platform
         run: python tests/platforms.py
+      - name: Check installs, versions, dependencies and logs
+        run: python tests/core.py
       - name: Run the smoke suite
         run: tests/smoke.sh
 
@@ -47,5 +49,7 @@ jobs:
         run: python -m compileall -q beastfly
       - name: Check discovery and launching on every platform
         run: python tests/platforms.py
+      - name: Check installs, versions, dependencies and logs
+        run: python tests/core.py
       - name: Run the smoke suite
         run: powershell -ExecutionPolicy Bypass -File tests\smoke.ps1

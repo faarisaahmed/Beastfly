@@ -15,10 +15,11 @@ import urllib.error
 import urllib.request
 
 from .. import config as cfg
+from ..ui import VERSION
 
 API = "https://api.nexusmods.com/v1"
 MOD_PAGE = "https://www.nexusmods.com/%s/mods/%s"
-USER_AGENT = "beastfly/0.1 (+silksong mod manager)"
+USER_AGENT = "beastfly/%s (+https://github.com/faarisaahmed/Beastfly)" % VERSION
 CACHE_TTL = 6 * 3600
 
 # Nexus names downloads "<Mod Name>-<mod id>-<version with dots as dashes>-<unix ts>",
