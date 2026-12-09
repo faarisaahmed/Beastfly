@@ -184,6 +184,17 @@ class Profiles:
             entry["disabled"] = sorted(disabled)
         self.save()
 
+    def rename_mod(self, old_id, new_id):
+        """Carry a mod's per-profile state across when its folder name changes."""
+        touched = False
+        for entry in self.data.values():
+            disabled = entry.get("disabled") or []
+            if old_id in disabled:
+                entry["disabled"] = sorted({new_id if d == old_id else d for d in disabled})
+                touched = True
+        if touched:
+            self.save()
+
     def drop_mod(self, mod_id):
         """Forget a removed mod everywhere."""
         touched = False

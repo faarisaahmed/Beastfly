@@ -38,13 +38,14 @@ jobs:
 
       - run: tests/no-secrets.sh
       - run: python tests/platforms.py
+      - run: python tests/core.py
       - run: tests/smoke.sh
 
       - name: Package
         run: |
           NAME="beastfly-${{ steps.version.outputs.number }}"
           mkdir -p "dist/$NAME"
-          cp -R beastfly install.sh install.ps1 tests README.md LICENSE "dist/$NAME/"
+          cp -R beastfly install.sh install.ps1 tests README.md CHANGELOG.md LICENSE "dist/$NAME/"
           find "dist/$NAME" -name '__pycache__' -type d -exec rm -rf {} +
           cd dist
           tar -czf "$NAME.tar.gz" "$NAME"

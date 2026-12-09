@@ -9,8 +9,9 @@ which is the single most confusing way for modding to fail, so that script is
 preferred over the executable whenever it is there.
 """
 
-import os
+import re
 import time
+from pathlib import Path
 
 from . import config as cfg
 from . import platforms as plat
@@ -51,6 +52,48 @@ def loader_script(conf):
     return script if plat.is_file(script) else None
 
 
+ROSETTA = Path("/Library/Apple/usr/libexec/oah/libRosettaRuntime")
+
+
+def mac_plan(conf):
+    """How the loader can get into the macOS build on this Mac.
+
+    BepInEx injects libdoorstop.dylib, and a library can only be loaded into a
+    process of the same architecture. The Silksong pack ships an x86_64-only
+    dylib, so on Apple Silicon the game has to run under Rosetta or the
+    injection silently fails and the game boots vanilla.
+
+    Returns {"arch": "x86_64" | None, "problem": str | None, "game": set,
+    "loader": set}. `arch` is what to force with `arch -<arch>`; None means
+    run as normal.
+    """
+    plan = {"arch": None, "problem": None, "game": set(), "loader": set()}
+    if conf.game is None:
+        return plan
+    binary = plat.game_binary(conf.game)
+    plan["game"] = plat.macho_archs(binary) if binary else set()
+    plan["loader"] = plat.macho_archs(conf.game / "libdoorstop.dylib")
+    if not plan["game"] or not plan["loader"]:
+        return plan                         # can't tell; don't second-guess
+
+    common = plan["game"] & plan["loader"]
+    native = "arm64" if plat.apple_silicon() else "x86_64"
+    if native in common:
+        return plan
+    if "x86_64" in common and plat.apple_silicon():
+        plan["arch"] = "x86_64"
+        if not plat.is_file(ROSETTA):
+            plan["problem"] = (
+                "Mods need the game to run under Rosetta, which isn't installed.\n"
+                "  Install it once with:  softwareupdate --install-rosetta --agree-to-license")
+        return plan
+    plan["problem"] = (
+        "The game is %s only but the loader is %s only, so mods can't load.\n"
+        "  A newer BepInEx pack may fix this - try /setup to reinstall it."
+        % ("/".join(sorted(plan["game"])), "/".join(sorted(plan["loader"]))))
+    return plan
+
+
 def launch(conf):
     """Start the game. Returns a short description of how it was started."""
     if not conf.configured:
@@ -88,11 +131,22 @@ def _launch_native(conf, executable, build):
         # The loader's own launcher: it exports the doorstop environment and
         # then execs the game, which is the only way mods load on macOS/Linux.
         plat.make_executable(script)
+        command = ["/bin/sh", str(script), executable.name]
+        how = "%s (mods loaded)" % BEPINEX_SCRIPT
+        if build == plat.MACOS:
+            plan = mac_plan(conf)
+            if plan["problem"]:
+                raise LaunchError(plan["problem"])
+            if plan["arch"]:
+                # The arch preference survives the exec inside the script, so
+                # the game itself comes up as x86_64 and can take the dylib.
+                command = ["arch", "-" + plan["arch"]] + command
+                how = "%s under Rosetta (mods loaded)" % BEPINEX_SCRIPT
         try:
-            plat.spawn(["/bin/sh", str(script), executable.name], cwd=conf.game)
+            plat.spawn(command, cwd=conf.game)
         except OSError as error:
             raise LaunchError("Could not run %s (%s)." % (BEPINEX_SCRIPT, error))
-        return "%s (mods loaded)" % BEPINEX_SCRIPT
+        return how
 
     if build == plat.MACOS:
         opener = plat.opener()
@@ -124,7 +178,9 @@ def _launch_windows_build(conf, executable, wrapper):
     prefix = plat.prefix_of(conf.game)
     wine = plat.wine_command()
     if prefix is not None and wine:
-        environment = dict(os.environ, WINEPREFIX=str(prefix.parent))
+        # WINEDLLOVERRIDES makes Wine load BepInEx's winhttp.dll instead of
+        # its own, whatever the prefix's registry says.
+        environment = plat.wine_env(prefix.parent)
         try:
             plat.spawn([wine, str(executable)], cwd=conf.game, env=environment)
         except OSError as error:
@@ -183,15 +239,25 @@ def _build_name(build):
 
 
 def steam_launch_options(conf):
-    """The Steam launch-options line that makes a native build load mods.
+    """The Steam launch-options line that makes this install load mods.
 
-    Steam runs the game's own executable, so on macOS and Linux the loader has
-    to be wedged in front of it. There is no API for this - the string has to
-    be pasted into Steam by hand.
+    Steam runs the game's own executable, so on macOS and Linux the loader
+    has to be wedged in front of it, and under Proton Wine has to be told to
+    use BepInEx's winhttp.dll. There is no API for any of this - the string
+    has to be pasted into Steam by hand. None when nothing is needed.
     """
+    if conf.game is None or not from_steam(conf.game):
+        return None
+    build = plat.build_of(conf.game)
+    if build == plat.WINDOWS:
+        if plat.HOST == plat.LINUX:
+            return 'WINEDLLOVERRIDES="%s" %%command%%' % plat.WINE_OVERRIDE
+        return None
     script = loader_script(conf)
     if script is None or plat.HOST == plat.WINDOWS:
         return None
+    if build == plat.MACOS and mac_plan(conf)["arch"]:
+        return 'arch -%s "%s" %%command%%' % (mac_plan(conf)["arch"], script)
     return '"%s" %%command%%' % script
 
 
@@ -204,8 +270,8 @@ def log_path(conf):
     return candidate if candidate.exists() else None
 
 
-def read_log(conf, lines=40, only_errors=False):
-    path = log_path(conf)
+def read_log(conf, lines=40, only_errors=False, path=None):
+    path = path or log_path(conf)
     if path is None:
         return None, []
     try:
@@ -219,11 +285,74 @@ def read_log(conf, lines=40, only_errors=False):
     return path, [l for l in content if l.strip()][-lines:]
 
 
-def log_age(conf):
-    path = log_path(conf)
+def log_age(conf, path=None):
+    path = path or log_path(conf)
     if path is None:
         return None
     try:
         return time.time() - path.stat().st_mtime
     except OSError:
         return None
+
+
+# BepInEx announces each plugin as it loads, then says whether it worked:
+#   [Info   :   BepInEx] Loading [ShowDamage 2.0.4]
+#   [Error  :   BepInEx] Error loading [Broken 1.0.0] : ...
+#   [Warning:   BepInEx] Could not load [Needy 1.0.0] because it has missing dependencies: ...
+_LOADING = re.compile(r"Loading \[(?P<name>.+?) (?P<version>[^ \]]+)\]")
+_FAILED = re.compile(r"(?:Error loading|Could not load|Skipping) \[(?P<name>.+?)(?: (?P<version>[^ \]]+))?\][ :]*(?P<why>.*)")
+_VERSION = re.compile(r"BepInEx (?P<version>\d+\.\d+[\d.]*)")
+_CHAINLOADER = "Chainloader started"
+_DONE = "Chainloader startup complete"
+
+
+def log_summary(conf):
+    """What the last run's BepInEx log says, or None if there's no log.
+
+    Returns {"bepinex", "started", "finished", "loaded": [(name, version)],
+    "failed": [(name, reason)], "errors": int}.
+    """
+    path = log_path(conf)
+    if path is None:
+        return None
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    summary = {"bepinex": "", "started": False, "finished": False,
+               "loaded": [], "failed": [], "duplicates": [], "errors": 0, "path": path}
+    for line in text.splitlines():
+        if not summary["bepinex"]:
+            match = _VERSION.search(line)
+            if match:
+                summary["bepinex"] = match.group("version")
+        if _CHAINLOADER in line:
+            summary["started"] = True
+        if _DONE in line:
+            summary["finished"] = True
+        failed = _FAILED.search(line)
+        if failed:
+            why = failed.group("why").strip()[:160]
+            if "newer version exists" in why:
+                # Two copies installed; BepInEx kept the newer one.
+                summary["duplicates"].append(failed.group("name"))
+            else:
+                summary["failed"].append((failed.group("name"), why))
+            continue
+        loading = _LOADING.search(line)
+        if loading:
+            summary["loaded"].append((loading.group("name"), loading.group("version")))
+        if line.startswith("[Error") or line.startswith("[Fatal"):
+            summary["errors"] += 1
+    return summary
+
+
+def player_log(conf):
+    """Unity's Player.log for this install - the record when BepInEx never ran."""
+    logs = plat.player_logs(conf.game) if conf.game else []
+    if not logs:
+        return None
+    try:
+        return max(logs, key=lambda path: path.stat().st_mtime)
+    except OSError:
+        return logs[0]

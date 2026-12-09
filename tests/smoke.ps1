@@ -51,7 +51,7 @@ with zipfile.ZipFile(sys.argv[2] + "/TestMod.zip", "w") as f:
     function Run([string]$command) {
         $arguments = $command.Split(" ")
         $output = ("n`nn`n" | python -m beastfly @arguments 2>&1 | Out-String)
-        if ($output -match "Traceback") {
+        if ($output -match "Traceback" -or $output -match "a bug in Beastfly") {
             Write-Host "FAIL  /$command"
             Write-Host ($output -split "`n" | Select-Object -First 25 | Out-String)
             $script:failed += 1
@@ -65,7 +65,8 @@ with zipfile.ZipFile(sys.argv[2] + "/TestMod.zip", "w") as f:
         "add", "add TestMod", "info TestMod", "remove TestMod", "updates", "missing",
         "profiles", "profiles create Second", "profiles Second", "profiles save Second",
         "profiles rename Second Third", "profiles delete Third",
-        "backup", "backup list", "launch", "logs 5", "path", "settings",
+        "backup", "backup list", "launch", "logs 5", "logs summary", "doctor", "search map",
+        "path", "settings",
         "settings auto_update on", "help", "help toggle", "bogus", "--version")) {
         Run $command
     }

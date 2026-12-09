@@ -1,0 +1,55 @@
+# Changelog
+
+## 0.2.0
+
+The Mac release. 0.1.1 only recognised the Windows `.exe`, so a native Mac
+install was never found; that, and everything below, is fixed here.
+
+**macOS**
+- Native macOS builds (`Hollow Knight Silksong.app`) are found and managed.
+- Apple Silicon: the Silksong BepInEx pack's `libdoorstop.dylib` is Intel-only,
+  so mods silently never loaded on M-series Macs. `/launch` now runs the game
+  under Rosetta, and the Steam launch options `/path` prints do the same.
+- Wineskin and Porting Kit wrappers are found in Documents, Desktop, Downloads,
+  Games and Applications, and one folder down; Spotlight covers the rest.
+- Paths dragged into Terminal (`Hollow\ Knight\ Silksong.app`), `.app` and
+  `.exe` files, and wrapper apps are all accepted wherever a path is asked for.
+- If the game moves, Beastfly notices and finds it again.
+- `install.sh` adds `~/.local/bin` to your PATH, so `beastfly` works in a new
+  Terminal without editing `.zshrc` by hand.
+- Quarantined loader files are cleared, and a game signature that blocks the
+  loader is detected.
+
+**Accuracy**
+- BepInEx installs now use `silksong_modding-BepInExPack_Silksong`; the old
+  `BepInEx-BepInExPack_Silksong` it picked before is deprecated.
+- Dependencies are resolved as a whole tree, not one level deep.
+- Updates download first and only then replace the old files; a failed update
+  leaves the working version installed. Old files no longer linger beside new
+  ones, and a disabled mod stays disabled.
+- Versions compare as numbers (`1.10.0` > `1.9.9`); downgrades aren't offered.
+- `/missing` also catches dependencies that are installed but switched off,
+  or older than required.
+- Wine launches set `WINEDLLOVERRIDES=winhttp=n,b`; Proton users get the
+  matching launch options.
+- Nexus zips installed from Downloads keep their Nexus id and version.
+- Save slots from different accounts are no longer merged.
+- "Is the game running?" matches the game itself, not any process that
+  mentions Silksong.
+
+**New**
+- `/doctor` checks every step between the game and your mods and offers to
+  fix what it can: the Wine winhttp override, Rosetta, run_bepinex.sh
+  permissions, doorstop config, plugins that failed last run, duplicates and
+  dependencies.
+- `/search` is an installable Thunderstore browser.
+- `/logs summary` (what loaded last run) and `/logs player` (Unity's log).
+- `/open` opens the mods, game, saves or config folder.
+- `/updates` also checks the BepInEx pack.
+
+**Interface**
+- Every list filters as you type after `/`, shows the highlighted item's
+  description, and has section headings.
+- `/settings` is an arrow-key list with a description for each setting.
+- Tables size their columns to fit, including CJK text.
+- Spinners while Thunderstore is fetched; download bars show sizes.

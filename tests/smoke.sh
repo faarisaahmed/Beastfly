@@ -51,7 +51,7 @@ PY
 
 run() {
   printf 'n\nn\n' | eval "$BEASTFLY" "$@" > "$WORK/out.txt" 2>&1 || true
-  if grep -q Traceback "$WORK/out.txt"; then
+  if grep -q -e Traceback -e "a bug in Beastfly" "$WORK/out.txt"; then
     echo "FAIL  /$*"; sed -n '1,25p' "$WORK/out.txt"; FAILED=$((FAILED+1))
   else
     printf 'ok    /%s\n' "$*"
@@ -81,6 +81,12 @@ run backup
 run "backup list"
 run launch
 run "logs 5"
+run "logs summary"
+run "logs player"
+run doctor
+run "search map"
+run "add $DOWNLOADS/TestMod.zip"
+run "remove TestMod"
 run path
 run settings
 run "settings auto_update on"

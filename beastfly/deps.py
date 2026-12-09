@@ -67,6 +67,10 @@ def tree(mod, mods, conf, max_depth=6):
             return node_children
         for dependency in dependencies_of(current, conf):
             if is_bepinex(dependency):
+                # The loader is a dependency of nearly everything; listing it
+                # under every node buries the tree. Show it once, at the top.
+                if depth > 0:
+                    continue
                 node_children.append({
                     "label": "BepInEx",
                     "ok": conf.bepinex_installed,
@@ -87,12 +91,15 @@ def tree(mod, mods, conf, max_depth=6):
             if not resolved.enabled:
                 note = "installed but disabled"
             if key.lower() in seen:
-                node_children.append({"label": resolved.id, "ok": resolved.enabled,
+                node_children.append({"label": resolved.name or resolved.id,
+                                      "ok": resolved.enabled,
                                       "note": note or "circular", "children": []})
                 continue
+            if not thunderstore.satisfies(resolved.version, version):
+                note = "installed %s, wants %s" % (resolved.version, version)
             node_children.append({
-                "label": resolved.id,
-                "ok": resolved.enabled,
+                "label": resolved.name or resolved.id,
+                "ok": resolved.enabled and not note,
                 "note": note,
                 "children": build(resolved, depth + 1, seen | {key.lower()}),
             })
@@ -144,25 +151,41 @@ def links(dependency, conf, package=None):
     ]
 
 
-def audit(mods, conf):
+def audit(mods, conf, only_enabled=False):
     """Every mod with unmet dependencies.
 
-    Returns [(mod, [{dependency, key, wanted, package}])], mods with gaps only.
+    Returns [(mod, [gap])], mods with gaps only. Each gap is
+    {dependency, key, wanted, package, problem, installed} where `problem` is
+    "missing", "disabled" (installed but switched off, so the mod that needs
+    it won't load either) or "outdated" (older than the version it asks for).
+    Disabled mods are audited too unless `only_enabled` - they'll need their
+    dependencies the moment they're switched on.
     """
     index = installed_index(mods)
     report = []
     for mod in mods:
+        if only_enabled and not mod.enabled:
+            continue
         gaps = []
         for dependency in dependencies_of(mod, conf):
             if is_bepinex(dependency):
                 if not conf.bepinex_installed:
                     gaps.append({"dependency": dependency, "key": "BepInEx",
-                                 "wanted": "", "package": None})
+                                 "wanted": "", "package": None, "problem": "missing",
+                                 "installed": None})
                 continue
             resolved, key, wanted = resolve(dependency, index)
             if resolved is None:
-                gaps.append({"dependency": dependency, "key": key,
-                             "wanted": wanted, "package": available(dependency, conf)})
+                gaps.append({"dependency": dependency, "key": key, "wanted": wanted,
+                             "package": available(dependency, conf), "problem": "missing",
+                             "installed": None})
+            elif mod.enabled and not resolved.enabled:
+                gaps.append({"dependency": dependency, "key": key, "wanted": wanted,
+                             "package": None, "problem": "disabled", "installed": resolved})
+            elif not thunderstore.satisfies(resolved.version, wanted):
+                gaps.append({"dependency": dependency, "key": key, "wanted": wanted,
+                             "package": available(dependency, conf), "problem": "outdated",
+                             "installed": resolved})
         if gaps:
             report.append((mod, gaps))
     return report

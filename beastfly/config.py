@@ -10,7 +10,9 @@ counts as an install and remembers what the user picked.
 
 import json
 import os
+import re
 from pathlib import Path
+from urllib.parse import unquote
 
 from . import platforms as plat
 
@@ -51,7 +53,12 @@ DEFAULTS = {
     "thunderstore_community": "hollow-knight-silksong",
     "nexus_api_key": "",
     "nexus_game_slug": "hollowknightsilksong",
+    # BOOKKEEPING - not shown in /settings
+    "bepinex_pack": "",     # "Owner-Name 1.2.3" of the pack Beastfly installed
 }
+
+# Keys /settings never shows or lets you type a value for.
+INTERNAL = {"bepinex_pack"}
 
 
 class Config:
@@ -203,8 +210,91 @@ def find_installs():
             if _is_dir(store_dir):
                 scan(store_dir, wrapper, kind)
 
+    # Anything else Spotlight knows about: an external drive, a folder in
+    # Documents, a GOG copy dragged somewhere unusual. Free on a Mac, and the
+    # difference between finding the game and asking for a path.
+    for hit in plat.spotlight("kMDItemFSName == '%s'" % plat.MACOS_APP):
+        if hit.suffix == ".app":
+            add(hit.parent, None, _store_for(hit))
+    for hit in plat.spotlight("kMDItemFSName == '%s'" % plat.WINDOWS_EXE):
+        add(hit.parent, wrapper_for(hit), _store_for(hit))
+
     found.sort(key=_rank)
     return found
+
+
+def _store_for(path):
+    lowered = str(path).lower()
+    for marker, store in (("steamapps", "steam"), ("gog", "gog"), ("xboxgames", "xbox"),
+                          ("epic games", "epic"), ("porting kit", "porting-kit"),
+                          ("whisky", "whisky"), ("crossover", "crossover")):
+        if marker in lowered:
+            return store
+    return "installed"
+
+
+def clean_typed_path(typed):
+    """A Path from whatever someone typed or dragged into the terminal.
+
+    Dragging a file into macOS Terminal pastes it shell-escaped
+    (Hollow\\ Knight\\ Silksong.app); other terminals quote it or paste a
+    file:// URL. All of those should just work.
+    """
+    text = (typed or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        text = text[1:-1]
+    if text.startswith("file://"):
+        text = unquote(text[len("file://"):])
+    if plat.HOST != plat.WINDOWS:
+        text = re.sub(r"\\(.)", r"\1", text)
+    return Path(text).expanduser()
+
+
+def locate_game(path):
+    """The install a typed path points at, as an install dict, or None.
+
+    Accepts the game folder itself, the .app or .exe inside it, the binary
+    deep inside an .app, a Porting Kit wrapper, or a folder that holds the
+    game folder (a steamapps/common, say).
+    """
+    path = Path(path)
+    try:
+        path = path.resolve()
+    except OSError:
+        pass
+
+    def install(game_dir, wrapper=None, kind="manual"):
+        return {"game": game_dir, "wrapper": wrapper, "kind": kind,
+                "build": plat.build_of(game_dir)}
+
+    # Inside the game's own bundle: .../Hollow Knight Silksong.app/Contents/...
+    for parent in [path] + list(path.parents):
+        if parent.name == plat.MACOS_APP and plat.holds_game(parent.parent):
+            return install(parent.parent)
+
+    if plat.is_file(path) and plat.holds_game(path.parent):
+        return install(path.parent, wrapper_for(path))
+    if plat.holds_game(path):
+        return install(path, wrapper_for(path))
+
+    # A wrapper .app with a Wine prefix inside it.
+    if path.name.endswith(".app"):
+        for drive_c in plat._app_prefixes(path):
+            for store in plat.WINDOWS_STORE_DIRS:
+                for name in plat.GAME_DIR_NAMES:
+                    for nested in ("", "Content"):
+                        candidate = drive_c / store / name / nested
+                        if plat.holds_game(candidate):
+                            return install(candidate, path, "porting-kit")
+
+    # One or two levels above the game folder.
+    for name in plat.GAME_DIR_NAMES:
+        for nested in ("", "Content", "game"):
+            for base in (path, path / "common", path / "steamapps/common"):
+                candidate = base / name / nested if nested else base / name
+                if plat.holds_game(candidate):
+                    return install(candidate, wrapper_for(candidate))
+    return None
 
 
 def describe_install(install):
