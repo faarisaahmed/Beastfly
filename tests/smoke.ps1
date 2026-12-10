@@ -8,6 +8,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Work = Join-Path ([System.IO.Path]::GetTempPath()) ("beastfly-smoke-" + [guid]::NewGuid())
 $env:BEASTFLY_HOME = Join-Path $Work "home"
+$env:BEASTFLY_NO_SELF_UPDATE = "1"   # stay offline
 $Game = Join-Path $Work "game\Hollow Knight Silksong"
 $Downloads = Join-Path $Work "downloads"
 

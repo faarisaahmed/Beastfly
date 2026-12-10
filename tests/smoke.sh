@@ -7,6 +7,7 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"
 export BEASTFLY_HOME="$WORK/home"
+export BEASTFLY_NO_SELF_UPDATE=1   # stay offline
 GAME="$WORK/game/Hollow Knight Silksong"
 DOWNLOADS="$WORK/downloads"
 BEASTFLY="python3 -c 'import sys;sys.path.insert(0,\"'$ROOT'\");from beastfly.cli import main;sys.exit(main())'"

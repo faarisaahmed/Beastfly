@@ -10,8 +10,10 @@ Run it directly: python3 tests/core.py
 
 import json
 import os
+import io
 import struct
 import sys
+import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -26,6 +28,7 @@ from beastfly import deps as deps_mod           # noqa: E402
 from beastfly import game as game_mod           # noqa: E402
 from beastfly import mods as mods_mod           # noqa: E402
 from beastfly import platforms as plat          # noqa: E402
+from beastfly import selfupdate                  # noqa: E402
 from beastfly.sources import thunderstore       # noqa: E402
 
 PASSED, FAILED = [], []
@@ -277,9 +280,79 @@ def test_paths():
           found is not None and found["wrapper"] == wrapper.resolve(), found)
 
 
+def _release(path, files):
+    """A release tarball like the real one: everything under beastfly-X/."""
+    with tarfile.open(str(path), "w:gz") as archive:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755 if name.endswith(".sh") else 0o644
+            archive.addfile(info, io.BytesIO(data))
+    return path
+
+
+def test_self_update():
+    install = WORK / "selfupdate/app"
+    (install / "beastfly").mkdir(parents=True)
+    (install / "beastfly/__init__.py").write_text("old = True\n")
+    (install / "beastfly/stale.py").write_text("gone in the new release\n")
+    (install / "install.sh").write_text("old installer\n")
+    (install / "my-notes.txt").write_text("mine\n")
+
+    good = _release(WORK / "selfupdate/good.tar.gz", {
+        "beastfly-9.9.9/beastfly/__init__.py": "new = True\n",
+        "beastfly-9.9.9/beastfly/__main__.py": "",
+        "beastfly-9.9.9/install.sh": "new installer\n",
+    })
+    selfupdate.apply(good, install)
+    equal("self-update: new code is in place",
+          (install / "beastfly/__init__.py").read_text(), "new = True\n")
+    check("self-update: files the new release dropped are gone",
+          not (install / "beastfly/stale.py").exists())
+    equal("self-update: files that aren't Beastfly's are kept",
+          (install / "my-notes.txt").read_text(), "mine\n")
+    check("self-update: the installer stays executable",
+          os.name == "nt" or os.access(str(install / "install.sh"), os.X_OK))
+    leftovers = [p.name for p in install.parent.iterdir() if p.name.startswith(".beastfly-update")]
+    equal("self-update: nothing left behind", leftovers, [])
+
+    def refused(label, archive):
+        before = (install / "beastfly/__init__.py").read_text()
+        try:
+            selfupdate.apply(archive, install)
+            raised = False
+        except selfupdate.UpdateError:
+            raised = True
+        check("self-update: refuses " + label, raised)
+        equal("self-update: %s leaves the old copy" % label,
+              (install / "beastfly/__init__.py").read_text(), before)
+
+    damaged = WORK / "selfupdate/damaged.tar.gz"
+    damaged.write_bytes(good.read_bytes()[:40])
+    refused("a damaged download", damaged)
+    refused("something that isn't Beastfly", _release(
+        WORK / "selfupdate/other.tar.gz", {"thing-1.0/README.md": "hi\n"}))
+    refused("paths outside the folder", _release(
+        WORK / "selfupdate/evil.tar.gz", {"beastfly-1/beastfly/__init__.py": "",
+                                          "beastfly-1/../../escaped.txt": "x"}))
+    check("self-update: nothing escaped", not (WORK / "escaped.txt").exists())
+
+    cache = selfupdate._cache_file()
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"version": "99.0.0", "checked": 0}))
+    equal("self-update: a newer release is noticed", selfupdate.cached_newer(), "99.0.0")
+    cache.write_text(json.dumps({"version": selfupdate.VERSION, "checked": 0}))
+    equal("self-update: the same version isn't offered", selfupdate.cached_newer(), None)
+    cache.unlink()
+    check("self-update: a git clone is left to git",
+          selfupdate.is_git_checkout(ROOT) == (ROOT / ".git").exists())
+
+
 def main():
     for test in (test_versions, test_closure, test_audit, test_find, test_reinstall,
-                 test_log_summary, test_macho, test_wine_registry, test_paths):
+                 test_log_summary, test_macho, test_wine_registry, test_paths,
+                 test_self_update):
         test()
     print("-" * 30)
     if FAILED:

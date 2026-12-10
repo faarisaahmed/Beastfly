@@ -15,6 +15,7 @@ from . import picker
 from . import platforms as plat
 from . import prompt as prompt_mod
 from . import saves as saves_mod
+from . import selfupdate
 from . import ui
 from .config import Config, find_bepinex, find_installs
 from .ui import ago as _ago, size as _bytes
@@ -160,6 +161,13 @@ class App:
 
     def startup_report(self):
         print()
+        if (self.conf["check_updates"] and self.conf["show_update_notifications"]
+                and not os.environ.get("BEASTFLY_NO_SELF_UPDATE")):
+            newer = selfupdate.cached_newer()
+            if newer:
+                ui.note("Beastfly %s is out - type %s to get it." % (
+                    newer, ui.accent("/update")))
+            selfupdate.refresh_in_background()
         if not self.conf.configured:
             ui.note("No game set up yet. Type " + ui.accent("/setup") + " to find Silksong.")
             print()
@@ -1072,7 +1080,54 @@ def _check_one(app, mod):
     return None
 
 
+def _restart():
+    """Start the freshly installed Beastfly in place of this one, with the
+    same arguments, so `beastfly update` carries on into the mod updates."""
+    folder = str(selfupdate.install_dir())
+    env = dict(os.environ)
+    env["PYTHONPATH"] = folder + (os.pathsep + env["PYTHONPATH"]
+                                  if env.get("PYTHONPATH") else "")
+    command = [sys.executable, "-m", "beastfly"] + sys.argv[1:]
+    sys.stdout.flush()
+    if os.name == "nt":
+        import subprocess
+        raise SystemExit(subprocess.call(command, env=env))
+    os.execve(sys.executable, command, env)
+
+
+def _offer_self_update(app):
+    """Update Beastfly itself if there's a newer release. True if it did."""
+    with ui.spinner("Checking for a new version of Beastfly..."):
+        version = selfupdate.newer(force=True)
+    if not version:
+        return False
+    print()
+    ui.note("Beastfly %s is out (you have %s)." % (ui.bold(version), ui.VERSION))
+    if selfupdate.is_git_checkout():
+        ui.info("This copy is a git clone. Update it with: "
+                + ui.accent("cd %s && git pull" % selfupdate.install_dir()))
+        print()
+        return False
+    if not ui.confirm("Update Beastfly now?", True):
+        print()
+        return False
+    try:
+        with ui.spinner("Downloading Beastfly %s..." % version):
+            selfupdate.update(version)
+    except selfupdate.UpdateError as error:
+        ui.fail(str(error))
+        ui.info("Nothing was changed.")
+        print()
+        return False
+    ui.good("Updated to Beastfly %s. Restarting..." % version)
+    print()
+    _restart()
+    return True
+
+
 def cmd_updates(app, args):
+    if app.conf["check_updates"] and not os.environ.get("BEASTFLY_NO_SELF_UPDATE"):
+        _offer_self_update(app)
     if not app.require_game():
         return
     installed = app.mods(refresh=True)
@@ -2510,7 +2565,7 @@ COMMANDS = {
                   "/add <path>     a zip, dll or folder dragged into the terminal"]),
     "remove":   (cmd_remove, "<mod>", "Uninstall a mod", "MODS"),
     "info":     (cmd_info, "<mod>", "Mod details and dependency tree", "MODS"),
-    "updates":  (cmd_updates, "", "Check for updates and install them", "MODS",
+    "updates":  (cmd_updates, "", "Update your mods, and Beastfly itself", "MODS",
                  ["/updates --refresh   re-download the Thunderstore index first"]),
     "missing":  (cmd_missing, "", "Find and fix unmet dependencies", "MODS"),
 

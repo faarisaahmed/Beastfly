@@ -72,3 +72,33 @@ jobs:
         run: python tests/core.py
       - name: Run the smoke suite
         run: powershell -ExecutionPolicy Bypass -File tests\smoke.ps1
+
+  # The one-line installers, run exactly as the README says, against the
+  # latest published release.
+  get-unix:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install twice (the second run is an update)
+        run: |
+          export HOME="$RUNNER_TEMP/home" SHELL=/bin/bash
+          mkdir -p "$HOME"
+          sh get.sh
+          sh get.sh
+          "$HOME/.local/bin/beastfly" --version
+
+  get-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install twice (the second run is an update)
+        shell: powershell
+        run: |
+          Get-Content -Raw get.ps1 | Invoke-Expression
+          Get-Content -Raw get.ps1 | Invoke-Expression
+          & "$env:LOCALAPPDATA\Programs\beastfly\beastfly.cmd" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }

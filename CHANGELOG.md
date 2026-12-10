@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- **Beastfly updates itself.** `beastfly update` installs the newest Beastfly,
+  then checks your mods. You're told at startup when a new version is out.
+- **One-line install:** `curl -fsSL https://raw.githubusercontent.com/faarisaahmed/Beastfly/main/get.sh | sh`
+  on Mac and Linux, `irm https://raw.githubusercontent.com/faarisaahmed/Beastfly/main/get.ps1 | iex`
+  on Windows. Running it again also updates.
+
 ## 0.2.0
 
 The Mac release. 0.1.1 only recognised the Windows `.exe`, so a native Mac
