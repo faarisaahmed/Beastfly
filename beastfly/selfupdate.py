@@ -42,6 +42,21 @@ def is_git_checkout(folder=None):
     return ((folder or install_dir()) / ".git").exists()
 
 
+def is_homebrew(folder=None):
+    return "Cellar" in (folder or install_dir()).parts
+
+
+def managed_elsewhere(folder=None):
+    """How to update a copy something else looks after, or None if Beastfly
+    can update itself."""
+    folder = folder or install_dir()
+    if is_homebrew(folder):
+        return "brew upgrade beastfly"
+    if is_git_checkout(folder):
+        return "cd %s && git pull" % folder
+    return None
+
+
 def _cache_file():
     return cfg.CACHE_DIR / "beastfly-release.json"
 
@@ -187,9 +202,9 @@ def apply(archive_path, dest=None):
 def update(version):
     """Download and install `version` over the running copy."""
     folder = install_dir()
-    if is_git_checkout(folder):
-        raise UpdateError("This copy is a git clone - update it with: cd %s && git pull"
-                          % folder)
+    other = managed_elsewhere(folder)
+    if other:
+        raise UpdateError("Update this copy with: " + other)
     if not os.access(str(folder), os.W_OK):
         raise UpdateError("Can't write to %s." % folder)
     with tempfile.TemporaryDirectory(prefix="beastfly-dl-") as scratch:

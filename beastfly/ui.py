@@ -8,7 +8,7 @@ import threading
 import unicodedata
 from contextlib import contextmanager
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 
 def _prepare_windows_console():

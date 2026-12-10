@@ -73,32 +73,62 @@ jobs:
       - name: Run the smoke suite
         run: powershell -ExecutionPolicy Bypass -File tests\smoke.ps1
 
-  # The one-line installers, run exactly as the README says, against the
-  # latest published release.
+  # The one-line installers, run as the README says, against a build of this
+  # commit: once with the runner's Python, once with no Python at all (the
+  # private copy), and a second time to check that updating works.
   get-unix:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-latest]
+        python: [system, private]
     steps:
       - uses: actions/checkout@v4
-      - name: Install twice (the second run is an update)
+      - name: Build a release tarball of this commit
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist/beastfly-ci"
+          cp -R beastfly install.sh install.ps1 README.md CHANGELOG.md LICENSE "$RUNNER_TEMP/dist/beastfly-ci/"
+          tar -czf "$RUNNER_TEMP/beastfly.tar.gz" -C "$RUNNER_TEMP/dist" beastfly-ci
+      - name: Install, then update
         run: |
           export HOME="$RUNNER_TEMP/home" SHELL=/bin/bash
+          export BEASTFLY_TARBALL="file://$RUNNER_TEMP/beastfly.tar.gz"
+          if [ "${{ matrix.python }}" = private ]; then export BEASTFLY_PRIVATE_PYTHON=1; fi
           mkdir -p "$HOME"
           sh get.sh
           sh get.sh
           "$HOME/.local/bin/beastfly" --version
+          if [ "${{ matrix.python }}" = private ]; then
+            grep -q "/.beastfly/python/bin/python3" "$HOME/.local/bin/beastfly"
+            "$HOME/.beastfly/python/bin/python3" --version
+          fi
 
   get-windows:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: [system, private]
     steps:
       - uses: actions/checkout@v4
-      - name: Install twice (the second run is an update)
+      - name: Build a release zip of this commit
         shell: powershell
         run: |
+          $dist = Join-Path $env:RUNNER_TEMP "dist\beastfly-ci"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item -Recurse beastfly, install.sh, install.ps1, README.md, CHANGELOG.md, LICENSE $dist
+          Compress-Archive -Path $dist -DestinationPath (Join-Path $env:RUNNER_TEMP "beastfly.zip")
+      - name: Install, then update
+        shell: powershell
+        run: |
+          $env:BEASTFLY_ZIP = Join-Path $env:RUNNER_TEMP "beastfly.zip"
+          if ("${{ matrix.python }}" -eq "private") { $env:BEASTFLY_PRIVATE_PYTHON = "1" }
           Get-Content -Raw get.ps1 | Invoke-Expression
           Get-Content -Raw get.ps1 | Invoke-Expression
-          & "$env:LOCALAPPDATA\Programs\beastfly\beastfly.cmd" --version
+          $cmd = Join-Path $env:LOCALAPPDATA "Programs\beastfly\beastfly.cmd"
+          & $cmd --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ("${{ matrix.python }}" -eq "private") {
+            if (-not (Select-String -Quiet -Path $cmd -Pattern "beastfly\\python\\python.exe")) { Write-Error "launcher isn't using the private Python" }
+          }

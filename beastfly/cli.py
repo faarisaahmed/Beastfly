@@ -165,8 +165,8 @@ class App:
                 and not os.environ.get("BEASTFLY_NO_SELF_UPDATE")):
             newer = selfupdate.cached_newer()
             if newer:
-                ui.note("Beastfly %s is out - type %s to get it." % (
-                    newer, ui.accent("/update")))
+                ui.note("Beastfly %s is out - %s to get it." % (
+                    newer, ui.accent(selfupdate.managed_elsewhere() or "type /update")))
             selfupdate.refresh_in_background()
         if not self.conf.configured:
             ui.note("No game set up yet. Type " + ui.accent("/setup") + " to find Silksong.")
@@ -1103,9 +1103,10 @@ def _offer_self_update(app):
         return False
     print()
     ui.note("Beastfly %s is out (you have %s)." % (ui.bold(version), ui.VERSION))
-    if selfupdate.is_git_checkout():
-        ui.info("This copy is a git clone. Update it with: "
-                + ui.accent("cd %s && git pull" % selfupdate.install_dir()))
+    other = selfupdate.managed_elsewhere()
+    if other:
+        how = "Homebrew" if selfupdate.is_homebrew() else "git"
+        ui.info("This copy is managed by %s. Update it with: %s" % (how, ui.accent(other)))
         print()
         return False
     if not ui.confirm("Update Beastfly now?", True):

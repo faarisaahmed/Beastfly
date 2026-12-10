@@ -345,6 +345,11 @@ def test_self_update():
     cache.write_text(json.dumps({"version": selfupdate.VERSION, "checked": 0}))
     equal("self-update: the same version isn't offered", selfupdate.cached_newer(), None)
     cache.unlink()
+    equal("self-update: a Homebrew copy is left to Homebrew",
+          selfupdate.managed_elsewhere(Path("/opt/homebrew/Cellar/beastfly/0.3.0/libexec")),
+          "brew upgrade beastfly")
+    equal("self-update: a plain copy updates itself",
+          selfupdate.managed_elsewhere(install), None)
     check("self-update: a git clone is left to git",
           selfupdate.is_git_checkout(ROOT) == (ROOT / ".git").exists())
 

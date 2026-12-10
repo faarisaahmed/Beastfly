@@ -12,8 +12,10 @@ if (-not (Test-Path (Join-Path $SrcDir "beastfly"))) {
 
 # `py` is the launcher the python.org installer adds; `python` is what the
 # Microsoft Store build and most PATH setups provide.
-$Python = $null
+# get.ps1 passes its private Python in BEASTFLY_PYTHON when the system has none.
+$Python = $env:BEASTFLY_PYTHON
 foreach ($candidate in @("py", "python", "python3")) {
+    if ($Python) { break }
     $found = Get-Command $candidate -ErrorAction SilentlyContinue
     if (-not $found) { continue }
     $version = & $candidate -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
@@ -23,7 +25,7 @@ foreach ($candidate in @("py", "python", "python3")) {
     }
 }
 if (-not $Python) {
-    Write-Error "beastfly needs Python 3.8 or newer. Install it from https://www.python.org/downloads/ and reopen this window."
+    Write-Error "beastfly needs Python 3.8 or newer. The easy way: irm https://raw.githubusercontent.com/faarisaahmed/Beastfly/main/get.ps1 | iex sets up a private Python for Beastfly. Or install it from https://www.python.org/downloads/ and reopen this window."
 }
 
 $BinDir = if ($env:BIN_DIR) { $env:BIN_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\beastfly" }
@@ -40,7 +42,7 @@ if not exist "%BEASTFLY_DIR%\beastfly" (
   exit /b 1
 )
 set "PYTHONPATH=%BEASTFLY_DIR%;%PYTHONPATH%"
-$Python -m beastfly %*
+"$Python" -m beastfly %*
 "@ | Set-Content -Path $Target -Encoding ASCII
 
 Write-Host "Installed $Target"
