@@ -32,23 +32,21 @@ Pure Python 3, standard library only. No pip, no build step.
 
 ## Quick start
 
-You need **Python 3.8 or newer** ([step by step](#install-step-by-step) if
-you're not sure you have it).
-
-**Mac or Linux:** open Terminal, paste this, press Enter:
+**Mac or Linux:** open Terminal and run
 
 ```sh
-mkdir -p ~/beastfly/app && cd ~/beastfly/app && curl -fsSL https://github.com/faarisaahmed/Beastfly/releases/latest/download/beastfly.tar.gz | tar xz --strip-components=1 && ./install.sh
+curl -fsSL https://raw.githubusercontent.com/faarisaahmed/Beastfly/main/get.sh | sh
 ```
 
-**Windows:** open PowerShell, paste this, press Enter:
+**Windows:** open PowerShell and run
 
 ```powershell
-mkdir -Force "$env:USERPROFILE\beastfly" | Out-Null; cd "$env:USERPROFILE\beastfly"; curl.exe -fsSLo beastfly.zip https://github.com/faarisaahmed/Beastfly/releases/latest/download/beastfly.zip; Remove-Item -Recurse -Force beastfly-* -ErrorAction SilentlyContinue; Expand-Archive -Force beastfly.zip -DestinationPath .; cd beastfly-*; powershell -ExecutionPolicy Bypass -File .\install.ps1
+irm https://raw.githubusercontent.com/faarisaahmed/Beastfly/main/get.ps1 | iex
 ```
 
-Then **close the window, open a new one**, and run `beastfly`. It finds the
-game, offers to install BepInEx (the loader mods need), and you're in.
+Then **open a new window** and type `beastfly`. It finds the game, offers to
+install BepInEx (the loader mods need), and you're in. You need Python 3.8 or
+newer; if you don't have it, the installer says how to get it.
 
 > **Playing through Steam on a Mac or Linux?** Steam's *Play* button starts
 > the game without the mod loader. Either start the game with `/launch`, or
@@ -57,10 +55,13 @@ game, offers to install BepInEx (the loader mods need), and you're in.
 
 ### Updating
 
-Run the same command again. It downloads the newest release and points the
-`beastfly` command at it. Your mods, profiles and settings stay as they are,
-since they live in the game folder and `~/.beastfly`. `beastfly --version`
-shows what you have, and the [changelog](CHANGELOG.md) lists what changed.
+```sh
+beastfly update
+```
+
+That updates Beastfly itself and then your mods. Beastfly also tells you when
+a new version is out each time you open it. Your mods, profiles and settings
+are never touched by an update.
 
 ## Install, step by step
 
@@ -368,7 +369,7 @@ Sixteen commands, because the lists do the work:
 | `/add` | Install from Downloads, by name, or a dragged-in file. `/add all` takes everything in Downloads. |
 | `/remove <mod>` | Uninstall a mod |
 | `/info <mod>` | Details and dependency tree |
-| `/updates` | Check for updates and install them |
+| `/updates` | Update your mods, and Beastfly itself |
 | `/missing` | Find and fix unmet dependencies |
 | `/profiles` | Switch, create, rename, delete profiles |
 | `/launch` | Launch Silksong with mods |
