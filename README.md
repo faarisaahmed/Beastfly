@@ -30,6 +30,9 @@ Thunderstore  · qol  ·  ✓ installed  ↑ update
 
 Pure Python 3, standard library only. No pip, no build step.
 
+**[faarisaahmed.github.io/Beastfly](https://faarisaahmed.github.io/Beastfly/)** has
+the install command for your system with a copy button.
+
 ## Quick start
 
 **Mac or Linux:** open Terminal and run
@@ -44,9 +47,19 @@ curl -fsSL https://raw.githubusercontent.com/faarisaahmed/Beastfly/main/get.sh |
 irm https://raw.githubusercontent.com/faarisaahmed/Beastfly/main/get.ps1 | iex
 ```
 
+**Homebrew:**
+
+```sh
+brew install faarisaahmed/tap/beastfly
+```
+
 Then **open a new window** and type `beastfly`. It finds the game, offers to
-install BepInEx (the loader mods need), and you're in. You need Python 3.8 or
-newer; if you don't have it, the installer says how to get it.
+install BepInEx (the loader mods need), and you're in.
+
+**No Python needed.** Beastfly is written in Python, but if your computer
+doesn't have it, the installer downloads a private copy for Beastfly alone
+into `~/.beastfly/python`. Nothing is installed system-wide. If you already
+have Python 3.8 or newer, that's used instead.
 
 > **Playing through Steam on a Mac or Linux?** Steam's *Play* button starts
 > the game without the mod loader. Either start the game with `/launch`, or
@@ -61,11 +74,14 @@ beastfly update
 
 That updates Beastfly itself and then your mods. Beastfly also tells you when
 a new version is out each time you open it. Your mods, profiles and settings
-are never touched by an update.
+are never touched by an update. (Installed with Homebrew? `brew upgrade
+beastfly`.)
 
 ## Install, step by step
 
-Beastfly needs **Python 3.8 or newer** and nothing else. Pick your platform.
+The quick start above is all most people need. This is the long way round,
+using a Python you already have: for a clone, or if you'd rather see each
+step. Beastfly needs **Python 3.8 or newer** and nothing else.
 
 ### macOS and Linux
 

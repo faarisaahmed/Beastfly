@@ -8,6 +8,9 @@
 set -e
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+# Which Python the launcher runs: get.sh passes its private copy here when the
+# system has none. Otherwise whatever `python3` is on PATH at the time.
+PYTHON="${BEASTFLY_PYTHON:-python3}"
 BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 TARGET="$BIN_DIR/beastfly"
 
@@ -18,11 +21,12 @@ fi
 
 # macOS ships a python3 stub that only offers to install the developer tools,
 # so "command exists" isn't enough - it has to actually run.
-if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+if ! "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
   echo "beastfly needs Python 3.8 or newer." >&2
   if [ "$(uname -s)" = "Darwin" ]; then
-    echo "  On a Mac: run 'xcode-select --install', or get Python from" >&2
-    echo "  https://www.python.org/downloads/ - then run ./install.sh again." >&2
+    echo "  The easy way: curl -fsSL https://raw.githubusercontent.com/faarisaahmed/Beastfly/main/get.sh | sh" >&2
+    echo "  sets up a private Python for Beastfly. Or install Python from" >&2
+    echo "  https://www.python.org/downloads/ and run ./install.sh again." >&2
   else
     echo "  Install it with your package manager (e.g. sudo apt install python3)." >&2
   fi
@@ -39,7 +43,7 @@ if [ ! -d "\$BEASTFLY_DIR/beastfly" ]; then
   echo "          re-run install.sh from wherever Beastfly lives now." >&2
   exit 1
 fi
-PYTHONPATH="\$BEASTFLY_DIR\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -m beastfly "\$@"
+PYTHONPATH="\$BEASTFLY_DIR\${PYTHONPATH:+:\$PYTHONPATH}" exec "$PYTHON" -m beastfly "\$@"
 EOF
 chmod +x "$TARGET"
 echo "Installed $TARGET"

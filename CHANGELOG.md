@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.2
+
+- **No Python needed.** If the computer has no Python 3.8+, the one-line
+  installer downloads a private copy for Beastfly alone (about 20 MB, checked
+  against its published checksum). On a Mac it never runs Apple's
+  placeholder `python3`, so the developer-tools popup doesn't appear.
+- **Homebrew:** `brew install faarisaahmed/tap/beastfly`, updated with
+  `brew upgrade beastfly`. Beastfly points Homebrew and git users at those
+  instead of updating itself.
+- **A website** at https://faarisaahmed.github.io/Beastfly/ with the install
+  command for your system and a copy button.
+
 ## 0.2.1
 
 - **Beastfly updates itself.** `beastfly update` installs the newest Beastfly,
