@@ -1,3 +1,5 @@
+<img src="docs/assets/logo.png" alt="Beastfly" width="88" align="right">
+
 # Beastfly
 
 [![release](https://img.shields.io/github/v/release/faarisaahmed/Beastfly?label=release)](https://github.com/faarisaahmed/Beastfly/releases/latest)
