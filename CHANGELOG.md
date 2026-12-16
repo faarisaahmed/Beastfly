@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+- **Nexus mods install themselves.** Download a mod in your browser and
+  Beastfly installs it as soon as it lands, or the next time you open it. Only
+  files your browser got from Nexus go in without a question; other mods found
+  in Downloads are asked about first. Two switches in `/settings` control it.
+- It checks which game a mod was built for, so Beastfly and Vengefly can share
+  a Downloads folder.
+- `.7z` and `.rar` mods work, using the system's own tools or 7-Zip.
+- A renamed newer version of a Nexus mod replaces the old one instead of
+  installing beside it.
+- Fixed: an unzipped folder holding both `plugins` and `patchers` put the
+  patcher inside `plugins`, where it never ran.
+
 ## 0.2.2
 
 - **No Python needed.** If the computer has no Python 3.8+, the one-line

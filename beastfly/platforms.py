@@ -124,6 +124,15 @@ def executable(game_dir):
     return None, None
 
 
+def game_assembly(game_dir):
+    """The game's own code, Managed/Assembly-CSharp.dll, or None."""
+    path, build = executable(game_dir)
+    if path is None:
+        return None
+    data = path / "Contents/Resources/Data" if build == MACOS else path.parent / DATA_DIR
+    return data / "Managed/Assembly-CSharp.dll"
+
+
 def build_of(game_dir):
     return executable(game_dir)[1]
 

@@ -1,9 +1,9 @@
 """Nexus Mods: version checks and mod metadata.
 
 Nexus gates file downloads behind Premium plus an nxm:// handshake, so
-Beastfly does not pretend to install from here. What it does do is tell you
-when a Nexus mod you installed by hand has a newer version, and hand you the
-page to grab it from. Needs a personal API key (Nexus account -> Site
+Beastfly doesn't fetch files from here: arrivals.py picks up what the browser
+downloads instead. This module tells you when a Nexus mod has a newer version,
+and hands you the page to grab it from. Needs a personal API key (Nexus account -> Site
 Preferences -> API Keys).
 """
 
@@ -36,6 +36,8 @@ class NexusError(Exception):
 def parse_folder_name(name):
     """Recover the Nexus mod id and version from a downloaded folder/file name."""
     name = re.sub(r"\.(zip|7z|rar|dll)$", "", name.strip(), flags=re.I)
+    # A second download of the same file: "Mod-12-1-0-1658980847 (1)".
+    name = re.sub(r"\s*\(\d+\)$", "", name)
     match = FOLDER_PATTERN.match(name)
     if not match:
         return None

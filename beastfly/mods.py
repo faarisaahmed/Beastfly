@@ -11,10 +11,12 @@ their paths.
 
 import json
 import shutil
+import tempfile
 import zipfile
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
+from . import archives
 from . import config as cfg
 from . import platforms as plat
 
@@ -122,6 +124,12 @@ def _assemblies(root):
         if path.is_file() and _is_assembly(path):
             out.append(path)
     return out
+
+
+def assembly_names(mod):
+    """File names of a mod's DLLs, as they're called when switched on."""
+    return [_base_name(path.name) for root in mod.paths if root.exists()
+            for path in _assemblies(root)]
 
 
 def _has_direct_assembly(directory):
@@ -467,11 +475,29 @@ def install_archive(archive, conf, mod_id=None, source="manual",
     if bepinex is None:
         raise InstallError("No game path configured. Run /setup first.")
 
+    if archives.handles(archive) and archive.is_file():
+        with tempfile.TemporaryDirectory(prefix="beastfly-") as scratch:
+            folder = Path(scratch) / archive.stem
+            if not archives.extract(archive, folder):
+                raise InstallError("Nothing on this computer can open %s. Install 7-Zip, or "
+                                   "unpack it and /add the folder." % archive.name)
+            return _install_as_zip(folder, conf, mod_id, source, source_id, version,
+                                   on_progress)
+
     if archive.is_dir():
+        if _is_unpacked_archive(archive):
+            return _install_as_zip(archive, conf, mod_id, source, source_id, version,
+                                   on_progress)
         return _install_folder(archive, conf, mod_id or archive.name)
 
     if archive.suffix.lower() == ".dll":
-        mod_id = mod_id or archive.stem
+        from .sources import nexus
+        parsed = nexus.parse_folder_name(archive.name)
+        if parsed and source == "manual":
+            source, source_id = "nexus", str(parsed["mod_id"])
+            version = version or parsed["version"]
+        mod_id = mod_id or (parsed["name"].strip().replace(" ", "") if parsed
+                            else archive.stem)
         target = bepinex / "plugins" / mod_id
         aside = _set_aside(bepinex, mod_id)
         try:
@@ -645,6 +671,30 @@ def _extract(zf, names, strip, bepinex, mod_id, written, total, on_progress):
             written.add(str(base))
             if on_progress:
                 on_progress(index, total)
+
+
+def _is_unpacked_archive(folder):
+    """A download someone (or Safari) unzipped, rather than a plain mod folder.
+
+    It needs the same routing a zip gets: copied as it is, a patcher would end
+    up inside plugins/ and never run.
+    """
+    from .sources import nexus
+    if nexus.parse_folder_name(folder.name):
+        return True
+    return any((folder / name).is_dir() for name in ("BepInEx", "patchers", "monomod"))
+
+
+def _install_as_zip(folder, conf, mod_id, source, source_id, version, on_progress):
+    """Install an unpacked archive exactly as if it had arrived as a zip."""
+    with tempfile.TemporaryDirectory(prefix="beastfly-") as scratch:
+        packed = Path(scratch) / (folder.name + ".zip")
+        # Dates before 1980 don't fit in a zip, and some archives carry none.
+        with zipfile.ZipFile(str(packed), "w", strict_timestamps=False) as zf:
+            for path in sorted(folder.rglob("*")):
+                if path.is_file() and not path.is_symlink():
+                    zf.write(str(path), path.relative_to(folder).as_posix())
+        return install_archive(packed, conf, mod_id, source, source_id, version, on_progress)
 
 
 def _install_folder(folder, conf, mod_id):
@@ -893,15 +943,16 @@ def _describe(path):
     if path.is_file():
         if name.lower().endswith(".dll"):
             return "1 dll"
-        if not name.lower().endswith(".zip"):
+        if archives.handles(path):
+            names = archives.names(path) or []
+        elif not name.lower().endswith(".zip") or not zipfile.is_zipfile(path):
             return None
-        if not zipfile.is_zipfile(path):
-            return None
-        try:
-            with zipfile.ZipFile(path) as zf:
-                names = zf.namelist()
-        except (zipfile.BadZipFile, OSError):
-            return None
+        else:
+            try:
+                with zipfile.ZipFile(path) as zf:
+                    names = zf.namelist()
+            except (zipfile.BadZipFile, OSError):
+                return None
         dlls = manifest = 0
         for entry in names:
             if entry.startswith("__MACOSX"):

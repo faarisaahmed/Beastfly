@@ -13,6 +13,7 @@ everything upstream sees one keyboard.
 
 import os
 import sys
+import time
 from contextlib import contextmanager
 
 try:
@@ -62,6 +63,37 @@ def read(fd):
     if BACKEND == "msvcrt":
         return _read_windows()
     return None
+
+
+def wait(fd, timeout):
+    """True once there's a key to read (or the input has closed)."""
+    if _pending:
+        return True
+    if BACKEND == "termios":
+        return bool(select.select([fd], [], [], timeout)[0])
+    if BACKEND == "msvcrt":
+        deadline = time.time() + timeout
+        while not msvcrt.kbhit():
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.03)
+    return True
+
+
+def discard():
+    """Throw away keys pressed before a question appeared.
+
+    For questions that show up on their own: someone typing a command at that
+    moment must not have it taken as the answer.
+    """
+    _pending.clear()
+    if not available():
+        return
+    if BACKEND == "termios":
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    elif BACKEND == "msvcrt":
+        while msvcrt.kbhit():
+            msvcrt.getwch()
 
 
 def read_within(fd, timeout):

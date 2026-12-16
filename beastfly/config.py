@@ -31,6 +31,8 @@ DEFAULTS = {
     "auto_install_deps": True,
     "auto_enable_new": True,
     "confirm_remove": True,
+    "watch_downloads": True,
+    "trust_nexus": True,
     # UPDATES
     "check_updates": True,
     "auto_update": False,

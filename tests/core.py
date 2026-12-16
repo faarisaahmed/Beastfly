@@ -11,10 +11,14 @@ Run it directly: python3 tests/core.py
 import json
 import os
 import io
+import plistlib
+import shutil
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -23,13 +27,15 @@ sys.path.insert(0, str(ROOT))
 WORK = Path(tempfile.mkdtemp(prefix="beastfly-core-"))
 os.environ["BEASTFLY_HOME"] = str(WORK / "home")
 
+from beastfly import archives                   # noqa: E402
+from beastfly import arrivals                   # noqa: E402
 from beastfly import config as cfg              # noqa: E402
 from beastfly import deps as deps_mod           # noqa: E402
 from beastfly import game as game_mod           # noqa: E402
 from beastfly import mods as mods_mod           # noqa: E402
 from beastfly import platforms as plat          # noqa: E402
 from beastfly import selfupdate                  # noqa: E402
-from beastfly.sources import thunderstore       # noqa: E402
+from beastfly.sources import nexus, thunderstore  # noqa: E402
 
 PASSED, FAILED = [], []
 
@@ -354,10 +360,224 @@ def test_self_update():
           selfupdate.is_git_checkout(ROOT) == (ROOT / ".git").exists())
 
 
+# -------------------------------------------------------------- downloads
+
+OURS, MINE, THEIRS = "hollowknightsilksong", "LoaderMod.dll", "ApiMod.dll"
+FIXTURES = ROOT / "tests" / "fixtures"
+
+
+def game_conf():
+    game = WORK / "downloads/Hollow Knight Silksong"
+    managed = game / plat.DATA_DIR / "Managed"
+    managed.mkdir(parents=True, exist_ok=True)
+    (game / "BepInEx/plugins").mkdir(parents=True, exist_ok=True)
+    (game / plat.WINDOWS_EXE).write_bytes(b"MZ")
+    shutil.copy(str(FIXTURES / "Assembly-CSharp.dll"), str(managed))
+    return InstallConf(game)
+
+
+def conf_mods(conf):
+    return conf.bepinex / "plugins"
+
+
+def test_which_game():
+    conf = game_conf()
+    for dll, want in (("LoaderMod.dll", arrivals.YES), ("ApiMod.dll", arrivals.NO),
+                      ("OtherMod.dll", arrivals.NO)):
+        path = zip_of(WORK / ("which-" + dll + ".zip"), dll)
+        equal("which game: " + dll, arrivals.for_this_game(path, conf), want)
+    equal("nexus name: a second copy still parses",
+          nexus.parse_folder_name("Mod-12-1-2-1700000000 (1).zip")["version"], "1.2")
+
+NEXUS_FILE = "https://supporter-files.nexus-cdn.com/1/12/Mod.zip?md5=x&expires=1"
+NEXUS_PAGE = "https://www.nexusmods.com/%s/mods/12?tab=files"
+
+
+def test_unpacked_folder():
+    """Safari unzips downloads, and the folder must install like the zip."""
+    conf = game_conf()
+    folder = WORK / "Two Parts-12-1-2-1700000000"
+    for area in ("plugins", "patchers"):
+        (folder / "BepInEx" / area).mkdir(parents=True)
+        shutil.copy(str(FIXTURES / MINE), str(folder / "BepInEx" / area / (area + ".dll")))
+    found = mods_mod.install_archive(folder, conf)
+    equal("unzipped folder: Nexus id and version", (found.source, found.source_id,
+                                                    found.version), ("nexus", "12", "1.2"))
+    check("unzipped folder: plugin in plugins",
+          (conf.bepinex / "plugins" / found.id / "plugins.dll").exists())
+    check("unzipped folder: patcher in patchers",
+          (conf.bepinex / "patchers" / found.id / "patchers.dll").exists())
+
+
+def mark_origin(path, address, page=""):
+    """Record where a file came from, the way this system's browsers do."""
+    if plat.HOST == plat.MACOS:
+        blob = plistlib.dumps([address, page], fmt=plistlib.FMT_BINARY)
+        subprocess.run(["/usr/bin/xattr", "-wx", "com.apple.metadata:kMDItemWhereFroms",
+                        blob.hex(), str(path)], check=True)
+    elif plat.HOST == plat.WINDOWS:
+        with open(str(path) + ":Zone.Identifier", "w") as handle:
+            handle.write("[ZoneTransfer]\nZoneId=3\nReferrerUrl=%s\nHostUrl=%s\n"
+                         % (page, address))
+    else:
+        os.setxattr(str(path), "user.xdg.origin.url", address.encode())
+        os.setxattr(str(path), "user.xdg.referrer.url", page.encode())
+
+
+def age(path, seconds=60):
+    when = time.time() - seconds
+    os.utime(str(path), (when, when))
+
+
+def zip_of(path, dll, inside=None):
+    with zipfile.ZipFile(str(path), "w") as zf:
+        if dll:
+            zf.write(str(FIXTURES / dll), inside or dll)
+        else:
+            zf.writestr("Knight.png", b"not a dll")
+    return path
+
+
+def test_origins():
+    path = WORK / "origin.zip"
+    path.write_bytes(b"x")
+    equal("origin: nothing recorded", arrivals.from_nexus(path), (False, ""))
+    try:
+        mark_origin(path, NEXUS_FILE, NEXUS_PAGE % OURS)
+    except OSError:
+        print("skip  origin: this disk keeps no file attributes")
+        return
+    equal("origin: Nexus, with the game", arrivals.from_nexus(path), (True, OURS))
+    mark_origin(path, NEXUS_FILE, "https://www.nexusmods.com/games/%s/mods/12" % OURS)
+    equal("origin: the newer page address", arrivals.from_nexus(path), (True, OURS))
+    mark_origin(path, NEXUS_FILE, "https://www.nexusmods.com/")
+    equal("origin: page withheld", arrivals.from_nexus(path), (True, ""))
+    for name, address in (("a link out of a Nexus page", "https://evil.example/Mod.zip"),
+                          ("a lookalike host", "https://nexusmods.com.evil.example/Mod.zip"),
+                          ("a lookalike prefix", "https://notnexusmods.com/Mod.zip"),
+                          ("a name in the path", "https://evil.example/nexusmods.com/Mod.zip"),
+                          ("a login in the address", "https://nexusmods.com@evil.example/M.zip"),
+                          ("an unencrypted address", "http://nexusmods.com/Mod.zip")):
+        mark_origin(path, address, NEXUS_PAGE % OURS)
+        equal("origin: not fooled by " + name, arrivals.from_nexus(path)[0], False)
+
+
+def test_watcher():
+    folder = WORK / "watched"
+    folder.mkdir()
+    zip_of(folder / "Old.zip", MINE)
+    origin = {}
+    real, arrivals.from_nexus = arrivals.from_nexus, lambda p: origin.get(p.name, (False, ""))
+
+    def watcher():
+        return arrivals.Watcher(folder, OURS, mods_mod.describe_archive,
+                                lambda p: arrivals.for_this_game(p, conf))
+
+    def names(found):
+        return sorted(a.path.name for a in found)
+
+    def add(name, dll, where=None, old=True):
+        if where:
+            origin[name] = where
+        path = zip_of(folder / name, dll)
+        if old:
+            age(path)
+        os.utime(str(folder))
+        return path
+
+    try:
+        conf = game_conf()
+        watch = watcher()
+        check("watch: the first run says so", watch.fresh)
+        equal("watch: what was already there is left alone", watch.poll(), [])
+
+        add("Mod-12-1-2-1700000000.zip", MINE, (True, OURS))
+        found = watch.poll()
+        equal("watch: a new Nexus mod is noticed", names(found), ["Mod-12-1-2-1700000000.zip"])
+        check("watch: and trusted", found and found[0].trusted)
+        equal("watch: only once", watch.poll(), [])
+
+        add("Elsewhere-12-1-2-1700000000.zip", MINE)
+        found = watch.poll()
+        check("watch: a Nexus-looking name alone isn't trusted",
+              len(found) == 1 and not found[0].trusted)
+        add("Theirs.zip", THEIRS)
+        equal("watch: the other game's mod is ignored", watch.poll(), [])
+        add("Wrong.zip", MINE, (True, "skyrim"))
+        equal("watch: another game's Nexus page is ignored", watch.poll(), [])
+        add("Photos.zip", None)
+        equal("watch: an ordinary zip is ignored", watch.poll(), [])
+        add("Skin.zip", None, (True, OURS))
+        found = watch.poll()
+        check("watch: a Nexus file with no DLL is explained, not installed",
+              len(found) == 1 and found[0].description is None and not found[0].trusted)
+
+        path = add("Arriving.zip", MINE, old=False)
+        equal("watch: a file that just appeared waits", watch.poll(), [])
+        equal("watch: then is taken once it stops changing", names(watch.poll()),
+              ["Arriving.zip"])
+        whole = path.read_bytes()
+        (folder / "Slow.zip").write_bytes(whole[:900])
+        equal("watch: half a zip waits", watch.poll() + watch.poll() + watch.poll(), [])
+        (folder / "Slow.zip").write_bytes(whole)
+        equal("watch: and is taken when complete",
+              names(watch.poll() + watch.poll() + watch.poll()), ["Slow.zip"])
+        (folder / "Browser.zip.crdownload").write_bytes(whole)
+        (folder / "Firefox.zip").write_bytes(b"")
+        equal("watch: unfinished browser files wait", watch.poll() + watch.poll(), [])
+        (folder / "Firefox.zip").unlink()
+
+        (folder / "Unzipped-12-1-2-1700000000").mkdir()
+        shutil.copy(str(FIXTURES / MINE), str(folder / "Unzipped-12-1-2-1700000000"))
+        watch.poll()
+        equal("watch: a folder Safari unzipped is found", names(watch.poll()),
+              ["Unzipped-12-1-2-1700000000"])
+
+        add("Closed.zip", MINE)
+        again = watcher()
+        check("watch: the record survives a restart", not again.fresh)
+        equal("watch: downloads made while closed are found", names(again.poll()),
+              ["Closed.zip"])
+        path = add("ByHand.zip", MINE)
+        again.note(path)
+        equal("watch: one installed by hand isn't offered again", again.poll(), [])
+
+        away = arrivals.Watcher(WORK / "not-there", OURS, mods_mod.describe_archive, None)
+        equal("watch: a missing folder is harmless", away.poll(), [])
+    finally:
+        arrivals.from_nexus = real
+
+
+def test_other_archives():
+    source = WORK / "Packed-12-1-2-1700000000"
+    source.mkdir()
+    shutil.copy(str(FIXTURES / MINE), str(source))
+    packed = WORK / "Packed-12-1-2-1700000000.7z"
+    tool = next((t for t in archives._tools() if t[0] in ("tar", "7z")), None)
+    if tool:
+        command = ([tool[1], "--format", "7zip", "-cf", str(packed), MINE] if tool[0] == "tar"
+                   else [tool[1], "a", str(packed), MINE])
+        subprocess.run(command, cwd=str(source), stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    if not packed.exists() or archives.names(packed) is None:
+        print("skip  7z: no tool here to make or read one")
+        return
+    conf = game_conf()
+    equal("7z: contents listed", archives.names(packed), [MINE])
+    equal("7z: recognised as a mod", mods_mod.describe_archive(packed), "1 dll")
+    equal("7z: and for this game", arrivals.for_this_game(packed, conf), arrivals.YES)
+    found = mods_mod.install_archive(packed, conf)
+    found = found[0] if isinstance(found, list) else found
+    equal("7z: installed with its Nexus id and version",
+          (found.source, found.source_id, found.version), ("nexus", "12", "1.2"))
+    check("7z: the DLL is in place", any(Path(conf_mods(conf)).rglob(MINE)))
+
+
 def main():
     for test in (test_versions, test_closure, test_audit, test_find, test_reinstall,
                  test_log_summary, test_macho, test_wine_registry, test_paths,
-                 test_self_update):
+                 test_self_update, test_which_game, test_unpacked_folder, test_origins,
+                 test_watcher, test_other_archives):
         test()
     print("-" * 30)
     if FAILED:

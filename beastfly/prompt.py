@@ -46,6 +46,18 @@ class Entry:
                    key=name, more=bool(hint))
 
 
+class Interrupted(Exception):
+    """Raised out of read_line when `watch` came back with something."""
+
+    def __init__(self, payload):
+        Exception.__init__(self)
+        self.payload = payload
+
+
+# How often `watch` is asked while the prompt sits idle, in seconds.
+WATCH_EVERY = 1.5
+
+
 def interactive():
     return keys.available()
 
@@ -144,6 +156,15 @@ class LineEditor:
         out.flush()
         self.drawn = 0
 
+    def erase(self):
+        """Take the prompt off the screen, leaving the cursor where it was."""
+        out = sys.stdout
+        if self.drawn:
+            out.write("\033[%dA" % self.drawn)
+        out.write("\r\033[J")
+        out.flush()
+        self.drawn = 0
+
     # ------------------------------------------------------------ editing
 
     def insert(self, text):
@@ -180,8 +201,13 @@ class LineEditor:
         self.selected = 0
 
 
-def read_line(prompt, entries, history, provider=None):
-    """Read one line with the slash menu. Raises EOFError / KeyboardInterrupt."""
+def read_line(prompt, entries, history, provider=None, watch=None):
+    """Read one line with the slash menu. Raises EOFError / KeyboardInterrupt.
+
+    `watch` is called every so often while nothing is typed. If it returns
+    anything, the prompt is cleared away and Interrupted carries it out - never
+    with text on the line, so a half-typed command is never lost.
+    """
     if not interactive():
         return input(prompt)
 
@@ -191,6 +217,13 @@ def read_line(prompt, entries, history, provider=None):
     with keys.raw(fd):
         editor.render()
         while True:
+            while watch and not editor.buffer:
+                found = watch()
+                if found:
+                    editor.erase()
+                    raise Interrupted(found)
+                if keys.wait(fd, WATCH_EVERY):
+                    break
             code = keys.read(fd)
             if code is None:
                 raise EOFError

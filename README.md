@@ -384,7 +384,7 @@ Sixteen commands, because the lists do the work:
 | --- | --- |
 | `/search` | Browse Thunderstore and install from the list |
 | `/toggle` | Turn mods on and off. `/toggle <mod>` flips one. |
-| `/add` | Install from Downloads, by name, or a dragged-in file. `/add all` takes everything in Downloads. |
+| `/add` | Install from Downloads (new Nexus downloads are picked up without it), by name, or a dragged-in file. `/add all` takes everything in Downloads. |
 | `/remove <mod>` | Uninstall a mod |
 | `/info <mod>` | Details and dependency tree |
 | `/updates` | Update your mods, and Beastfly itself |
@@ -461,11 +461,44 @@ and the old files are removed rather than left beside the new ones. A mod you
 had switched off stays off. If Beastfly installed BepInEx, `/updates` checks
 the loader pack too.
 
-**Nexus Mods is version-check only, by design.** Nexus gates file downloads
-behind Premium plus an `nxm://` handshake, so Beastfly will not pretend to
-install from it. What it does: recognise Nexus download folder names
-(`ShowDamage HealthBar-28-2-0-4-1758980847` → mod 28, v2.0.4), tell you when a
-newer version exists, and hand you the page URL. Download it, then `/add` it.
+**Nexus Mods**: you download, Beastfly does the rest. Nexus gates downloads by
+other programs behind Premium, so Beastfly can't fetch the file itself, but it
+picks it up the moment your browser has it.
+
+### Mods from Nexus
+
+Download the mod in your browser, with the normal **Manual download** button.
+That's all: if Beastfly is open it installs the mod as soon as the download
+finishes, and if it isn't, it does so the next time you open it. A free Nexus
+account is enough and no API key is needed.
+
+```
+beastfly>   New from Nexus: ShowDamage HealthBar-28-2-0-4-1758980847.zip
+  ✓ Installed ShowDamageHealthBar 2.0.4
+```
+
+- **Only real Nexus downloads install without a question.** Browsers record
+  where a file came from, and that record is what's checked, not the file's
+  name. Other mods that land in Downloads are asked about first, because a mod
+  is code that runs on your computer. Firefox on Linux, and Safari when it
+  unzips downloads for you, leave no record, so those are asked about too.
+- **Only Silksong mods.** The DLLs inside say which game they were built
+  for. Hollow Knight mods are left for
+  [Vengefly](https://github.com/faarisaahmed/Vengefly).
+- **A newer version replaces the old one**, even if the file was renamed, and
+  a mod you had switched off stays off. An older version asks first.
+- `.zip`, `.7z`, `.rar`, `.dll` and unzipped folders all work. `.7z` and `.rar`
+  are opened with what your system has: macOS and recent Windows can do it
+  alone, otherwise install 7-Zip.
+- Files already in Downloads before this feature first runs are left alone;
+  `/add` lists them. Your downloads are never moved or deleted.
+
+`/settings` has both switches: *Pick up new downloads* and *Install Nexus
+downloads unasked*.
+
+Nexus file names carry the mod's id and version
+(`ShowDamage HealthBar-28-2-0-4-1758980847` → mod 28, v2.0.4). With an API key,
+`/updates` uses them to tell you when a newer version exists and links the page.
 
 ### Getting a Nexus API key
 
